@@ -35,6 +35,9 @@ from app.services.intelligence.price_series import (
     build_price_series,
 )
 from app.services.replay.cohort import compare_strategies
+from app.services.replay.portfolio_simulator import (
+    PortfolioSimulator, PortfolioLimits,
+)
 from app.services.intelligence.snapshot import build_snapshot, load_wallet_trades
 
 logger = get_logger(__name__)
@@ -67,6 +70,10 @@ class BacktestConfig:
     min_liquidity_proxy_sol: float = 1.0
     min_wallet_score: float = 50.0
     skip_deteriorating: bool = False
+    # Portfolio limits, as % of CURRENT equity (ISSUE-08).
+    max_position_pct: float = 5.0
+    max_token_exposure_pct: float = 10.0
+    max_total_exposure_pct: float = 60.0
 
     def multipliers(self) -> tuple:
         """(slippage, fee) multipliers, scaled by scenario severity."""
@@ -118,6 +125,9 @@ class SimulatedTrade:
     exit_quality: DataQuality = DataQuality.MISSING
     liquidity_proxy_sol: Optional[float] = None
     source_wallet_address: Optional[str] = None
+    # Portfolio outcome — how much capital was actually available (ISSUE-08).
+    portfolio_allocated_sol: Optional[float] = None
+    portfolio_reason: Optional[str] = None
     # As-of intelligence captured at decision time (§17, §53).
     wallet_score_at_entry: Optional[float] = None
     wallet_trend_at_entry: Optional[str] = None
@@ -340,6 +350,61 @@ def simulate_trade(
     return sim
 
 
+def _run_portfolio(sims, cfg: BacktestConfig) -> PortfolioSimulator:
+    """Replay settled trades through a finite-capital ledger (ISSUE-08).
+
+    Entries are opened chronologically and closed at their own exit time,
+    so positions genuinely overlap and later trades are sized from the
+    capital that actually remains.
+    """
+    portfolio = PortfolioSimulator(
+        cfg.initial_capital_sol,
+        PortfolioLimits(
+            max_position_pct=cfg.max_position_pct,
+            max_token_exposure_pct=cfg.max_token_exposure_pct,
+            max_total_exposure_pct=cfg.max_total_exposure_pct,
+        ),
+    )
+
+    # Interleave entries and exits in true chronological order.
+    events = []
+    for i, s in enumerate(sims):
+        if s.replica_pnl_sol is None or s.replica_entry_price is None:
+            continue
+        entry_at = s.detected_at or s.source_entry_time
+        events.append((entry_at, 0, i, "OPEN", s))
+        exit_at = entry_at + timedelta(seconds=s.source_hold_seconds or 0)
+        events.append((exit_at, 1, i, "CLOSE", s))
+    events.sort(key=lambda e: (e[0], e[1]))
+
+    opened: Dict[int, str] = {}
+    for when, _order, idx, kind, s in events:
+        if kind == "OPEN":
+            requested = portfolio.equity_sol * (cfg.position_pct / 100.0)
+            r = portfolio.open_position(
+                token_address=s.token_address,
+                entry_price_sol=s.replica_entry_price,
+                notional_sol=requested,
+                timestamp=when,
+                source_wallet_address=s.source_wallet_address,
+            )
+            if r.accepted and r.position:
+                opened[idx] = r.position.position_id
+                s.portfolio_allocated_sol = r.allocated_sol
+                s.portfolio_reason = r.reason
+            else:
+                s.portfolio_allocated_sol = 0.0
+                s.portfolio_reason = r.reason
+        else:
+            pid = opened.pop(idx, None)
+            if pid and s.replica_exit_price:
+                portfolio.close_position(
+                    pid, exit_price_sol=s.replica_exit_price, timestamp=when
+                )
+
+    return portfolio
+
+
 async def run_backtest(
     db: AsyncSession,
     run: BacktestRun,
@@ -406,28 +471,25 @@ async def run_backtest(
     skipped = [s for s in sims if s.decision != "COPY"]
     settled = [s for s in copied if s.replica_pnl_sol is not None]
 
-    equity = cfg.initial_capital_sol
-    equity_curve = []
-    peak = equity
-    max_dd = 0.0
+    # ISSUE-08/10: run the settled trades through a real portfolio ledger
+    # instead of summing independent P&Ls. Capital is finite, positions
+    # overlap, and a trade that cannot be afforded is resized or rejected.
+    portfolio = _run_portfolio(settled, cfg)
+    pmetrics = portfolio.metrics()
+    equity = portfolio.equity_sol
+    equity_curve = portfolio.equity_curve
+    max_dd = portfolio.max_drawdown_pct
 
-    for s in sorted(settled, key=lambda x: x.source_entry_time):
-        equity += s.replica_pnl_sol
-        peak = max(peak, equity)
-        dd = ((peak - equity) / peak * 100.0) if peak > 0 else 0.0
-        max_dd = max(max_dd, dd)
-        equity_curve.append({
-            "timestamp": s.source_entry_time.isoformat(),
-            "equity_sol": round(equity, 8),
-            "drawdown_pct": round(dd, 4),
-        })
+    # Win/loss counts come from positions the portfolio ACTUALLY opened.
+    # Counting simulated trades the ledger could not fund would describe a
+    # strategy that was never executed (ISSUE-10).
+    ledger_closed = portfolio.closed_positions
+    wins = [p for p in ledger_closed if (p.realized_pnl_sol or 0) > 0]
+    losses = [p for p in ledger_closed if (p.realized_pnl_sol or 0) <= 0]
+    gross_win = sum(p.realized_pnl_sol for p in wins) if wins else 0.0
+    gross_loss = abs(sum(p.realized_pnl_sol for p in losses)) if losses else 0.0
 
-    wins = [s for s in settled if s.replica_pnl_sol > 0]
-    losses = [s for s in settled if s.replica_pnl_sol <= 0]
-    gross_win = sum(s.replica_pnl_sol for s in wins)
-    gross_loss = abs(sum(s.replica_pnl_sol for s in losses))
-
-    returns = [s.replica_return_pct for s in settled if s.replica_return_pct is not None]
+    returns = [p.return_pct for p in ledger_closed if p.return_pct is not None]
     deviations = [s.entry_deviation_pct for s in copied if s.entry_deviation_pct is not None]
     drags = [s.execution_drag_pct for s in settled if s.execution_drag_pct is not None]
 
@@ -438,7 +500,7 @@ async def run_backtest(
     missing = sum(1 for s in sims if s.entry_quality == DataQuality.MISSING)
     quality_score = round((exact + 0.5 * estimated) / total * 100.0, 1) if total else 0.0
 
-    net_pnl = equity - cfg.initial_capital_sol
+    net_pnl = portfolio.realized_pnl_sol
 
     # ── Persist trades ───────────────────────────────────────────────
     await db.execute(
@@ -482,6 +544,7 @@ async def run_backtest(
         eligible_trades=total - sum(
             1 for s in sims if s.entry_quality == DataQuality.MISSING
         ),
+        # Copied = decided to copy. funded = the ledger could afford it.
         copied_trades=len(copied),
         skipped_trades=len(skipped),
         initial_capital=cfg.initial_capital_sol,
@@ -489,7 +552,7 @@ async def run_backtest(
         net_pnl=net_pnl,
         total_return_pct=(net_pnl / cfg.initial_capital_sol * 100.0)
         if cfg.initial_capital_sol else None,
-        win_rate=(len(wins) / len(settled) * 100.0) if settled else None,
+        win_rate=(len(wins) / len(ledger_closed) * 100.0) if ledger_closed else None,
         profit_factor=(gross_win / gross_loss) if gross_loss > 0 else (
             999.0 if gross_win > 0 else None
         ),
@@ -538,6 +601,18 @@ async def run_backtest(
         "avg_entry_deviation_pct": round(sum(deviations) / len(deviations), 3)
         if deviations else None,
         "data_quality_score": quality_score,
+        # ISSUE-08: real ledger figures, labelled NEW ENGINE so they are not
+        # compared against results from the old accounting (§40).
+        "engine": "NEW_ENGINE_PORTFOLIO_SIMULATOR",
+        "portfolio": {
+            "cash_sol": pmetrics["cash_sol"],
+            "reserved_sol": pmetrics["reserved_sol"],
+            "fees_sol": pmetrics["fees_sol"],
+            "rejected_entries": pmetrics["rejected_entries"],
+            "open_positions": pmetrics["open_positions"],
+            "closed_positions": pmetrics["closed_positions"],
+            "peak_equity_sol": pmetrics["peak_equity_sol"],
+        },
     }
 
 

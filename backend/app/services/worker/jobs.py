@@ -177,6 +177,12 @@ async def run_backtest_job(
 
             try:
                 summary = await run_backtest(db, run, cfg)
+                # Persist ledger facts + engine label (§40) alongside config.
+                run.config_snapshot = {
+                    **(run.config_snapshot or {}),
+                    "engine": summary.get("engine"),
+                    "portfolio": summary.get("portfolio"),
+                }
                 if with_comparison:
                     summary["comparison"] = await run_scenario_comparison(db, run, cfg)
                     run.config_snapshot = {

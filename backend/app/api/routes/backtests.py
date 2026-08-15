@@ -216,6 +216,8 @@ async def get_backtest_result(
         "status": run.status,
         "config": run.config_snapshot,
         "error": None,
+        "engine": (run.config_snapshot or {}).get("engine"),
+        "portfolio": (run.config_snapshot or {}).get("portfolio"),
         "data_quality_score": run.data_quality_score,
         "data_quality_details": details,
         "initial_capital_sol": run.initial_capital_sol,
