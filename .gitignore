@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.venv/
+venv/
+env/
+
+# Node
+node_modules/
+.next/
+out/
+.turbo/
+
+# Environment
+.env
+.env.local
+.env.production
+.env.staging
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+docker-compose.override.yml
+
+# Logs
+*.log
+logs/
+
+# Database
+*.db
+*.sqlite3
+
+# Testing
+.coverage
+htmlcov/
+.pytest_cache/
+
+# Secrets - NEVER commit these
+*.pem
+*.key
+seed_phrase*
+private_key*
+
+# Working specification documents — not part of the shipped codebase
+AI_WALLET_AUTOPILOT.md
+IMPLEMENTATION_STATUS.md
+CLAUDE.md
+V3_PRODUCTION_SPEC.md
+V4_REAL_SYSTEM_SPEC.md
+V5_DIRECTIVE.md
+V6_DIRECTIVE.md
+WALLET_SCORING_SPEC.md
+
+# Env symlink inside backend
+backend/.env

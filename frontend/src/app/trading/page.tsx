@@ -1,0 +1,413 @@
+"use client";
+
+import { useState } from "react";
+import useSWR from "swr";
+import {
+  ApiError,
+  TradingState,
+  DecisionRow,
+  getTradingState,
+  setTradingMode,
+  pauseTrading,
+  resumeTrading,
+  emergencyStop,
+  clearEmergencyStop,
+  cancelPending,
+  getOpenPositions,
+  getRecentDecisions,
+} from "@/lib/api";
+import { cn, modeEmoji } from "@/lib/utils";
+
+const MODES = ["OFF", "PAPER", "SHADOW", "LIVE"] as const;
+
+export default function TradingPage() {
+  const {
+    data: state,
+    error: stateError,
+    isLoading,
+    mutate,
+  } = useSWR<TradingState>("trading-state", getTradingState, {
+    refreshInterval: 5000,
+  });
+
+  const { data: positions, mutate: mutatePositions } = useSWR(
+    "open-positions",
+    getOpenPositions,
+    { refreshInterval: 10000 }
+  );
+
+  const { data: decisions } = useSWR<{ decisions: DecisionRow[] }>(
+    "recent-decisions",
+    () => getRecentDecisions(20),
+    { refreshInterval: 10000 }
+  );
+
+  const [busy, setBusy] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    kind: "ok" | "err" | "warn";
+    msg: string;
+  } | null>(null);
+  const [confirmLive, setConfirmLive] = useState(false);
+
+  function notify(kind: "ok" | "err" | "warn", msg: string) {
+    setToast({ kind, msg });
+    setTimeout(() => setToast(null), 7000);
+  }
+
+  /** Wraps an action with busy state + error surfacing. */
+  async function run(key: string, fn: () => Promise<unknown>, okMsg?: string) {
+    setBusy(key);
+    try {
+      const result = await fn();
+      await mutate();
+      await mutatePositions();
+      if (okMsg) notify("ok", okMsg);
+      return result;
+    } catch (e) {
+      const msg = e instanceof ApiError ? e.message : String(e);
+      notify("err", msg);
+      return null;
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onSelectMode(mode: string) {
+    if (mode === state?.mode) return;
+    if (mode === "LIVE") {
+      setConfirmLive(true);
+      return;
+    }
+    await run(`mode-${mode}`, () => setTradingMode(mode), `Trading mode set to ${mode}`);
+  }
+
+  async function onEmergencyStop(closePositions: boolean) {
+    const res = await run(
+      "estop",
+      () => emergencyStop(closePositions),
+      undefined
+    );
+    if (res && typeof res === "object" && "close_positions" in res) {
+      const r = res as Awaited<ReturnType<typeof emergencyStop>>;
+      if (r.close_positions?.status === "COULD_NOT_CONFIRM") {
+        notify("warn", r.close_positions.message);
+      } else {
+        notify("ok", `Emergency stop active. ${r.message}`);
+      }
+    }
+  }
+
+  // ── Connection failure — say so loudly, never render fake data ──
+  if (stateError) {
+    return (
+      <div className="rounded-xl border border-[var(--accent-red)] bg-[var(--accent-red)]/5 p-6">
+        <h3 className="font-bold text-[var(--accent-red)]">
+          Cannot reach the backend
+        </h3>
+        <p className="mt-2 text-sm text-[var(--text-secondary)]">
+          {stateError instanceof ApiError
+            ? stateError.message
+            : String(stateError)}
+        </p>
+        <p className="mt-3 text-xs text-[var(--text-muted)]">
+          Trading controls are unavailable until the API responds. Start the
+          backend, then this page will recover automatically.
+        </p>
+      </div>
+    );
+  }
+
+  const blocked = state ? !state.can_open_new_trades : true;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-start justify-between">
+        <div>
+          <h2 className="text-xl font-bold text-[var(--text-primary)]">
+            Trading Control Center
+          </h2>
+          <p className="text-sm text-[var(--text-muted)]">
+            All controls write authoritative backend state (§106)
+          </p>
+        </div>
+        {isLoading && (
+          <span className="text-xs text-[var(--text-muted)]">syncing…</span>
+        )}
+      </div>
+
+      {toast && (
+        <div
+          className={cn(
+            "rounded-lg border px-4 py-3 text-sm",
+            toast.kind === "ok" &&
+              "border-[var(--accent-green)] bg-[var(--accent-green)]/10 text-[var(--accent-green)]",
+            toast.kind === "err" &&
+              "border-[var(--accent-red)] bg-[var(--accent-red)]/10 text-[var(--accent-red)]",
+            toast.kind === "warn" &&
+              "border-[var(--accent-yellow)] bg-[var(--accent-yellow)]/10 text-[var(--accent-yellow)]"
+          )}
+        >
+          {toast.msg}
+        </div>
+      )}
+
+      {/* Emergency stop banner */}
+      {state?.emergency_stop && (
+        <div className="rounded-xl border border-[var(--accent-red)] bg-[var(--accent-red)]/10 p-5">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h3 className="font-bold text-[var(--accent-red)]">
+                ⚠️ EMERGENCY STOP ACTIVE
+              </h3>
+              <p className="mt-1 text-sm text-[var(--text-secondary)]">
+                {state.emergency_stop_reason}
+              </p>
+              <p className="mt-1 text-xs text-[var(--text-muted)]">
+                Since {new Date(state.emergency_stopped_at!).toLocaleString()} ·
+                All new entries blocked
+              </p>
+            </div>
+            <button
+              onClick={() =>
+                run("clear", clearEmergencyStop, "Emergency stop cleared")
+              }
+              disabled={busy === "clear"}
+              className="shrink-0 rounded-lg border border-[var(--accent-red)] px-4 py-2 text-sm font-semibold text-[var(--accent-red)] hover:bg-[var(--accent-red)]/10 disabled:opacity-50"
+            >
+              {busy === "clear" ? "Clearing…" : "Clear Emergency Stop"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Trading mode (§76) */}
+      <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-6">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Trading Mode
+          </h3>
+          <span
+            className={cn(
+              "rounded-full px-3 py-1 text-xs font-bold",
+              blocked
+                ? "bg-[var(--accent-red)]/15 text-[var(--accent-red)]"
+                : "bg-[var(--accent-green)]/15 text-[var(--accent-green)]"
+            )}
+          >
+            {blocked ? "NEW ENTRIES BLOCKED" : "ACCEPTING ENTRIES"}
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {MODES.map((mode) => {
+            const active = state?.mode === mode;
+            const isLive = mode === "LIVE";
+            return (
+              <button
+                key={mode}
+                onClick={() => onSelectMode(mode)}
+                disabled={!!busy || isLoading}
+                title={
+                  isLive
+                    ? "LIVE requires a reviewed secure signer — currently unavailable"
+                    : undefined
+                }
+                className={cn(
+                  "flex items-center justify-center gap-2 rounded-lg border px-4 py-3 text-sm font-semibold transition-colors disabled:opacity-50",
+                  active
+                    ? "border-[var(--accent-blue)] bg-[var(--accent-blue)]/10 text-[var(--accent-blue)]"
+                    : "border-[var(--border-color)] text-[var(--text-secondary)] hover:border-[var(--text-muted)]",
+                  isLive && !active && "border-dashed"
+                )}
+              >
+                <span>{modeEmoji(mode)}</span>
+                {busy === `mode-${mode}` ? "…" : mode}
+              </button>
+            );
+          })}
+        </div>
+
+        {state && state.blocking_reasons.length > 0 && (
+          <ul className="mt-4 space-y-1">
+            {state.blocking_reasons.map((r) => (
+              <li key={r} className="text-xs text-[var(--text-muted)]">
+                • {r}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* Master controls (§77) */}
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <button
+          onClick={() => run("pause", pauseTrading, "Trading paused")}
+          disabled={!!busy || state?.is_paused}
+          className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-4 text-center text-sm font-medium text-[var(--accent-yellow)] hover:border-[var(--accent-yellow)] disabled:opacity-40"
+        >
+          {busy === "pause" ? "Pausing…" : state?.is_paused ? "⏸ Paused" : "⏸ Pause Trading"}
+        </button>
+
+        <button
+          onClick={() => run("resume", resumeTrading, "Trading resumed")}
+          disabled={!!busy || (!state?.is_paused && !state?.emergency_stop)}
+          className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-4 text-center text-sm font-medium text-[var(--accent-green)] hover:border-[var(--accent-green)] disabled:opacity-40"
+        >
+          {busy === "resume" ? "Resuming…" : "▶ Resume Trading"}
+        </button>
+
+        <button
+          onClick={() =>
+            run("cancel", async () => {
+              const r = await cancelPending();
+              notify("ok", r.message);
+            })
+          }
+          disabled={!!busy}
+          className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-4 text-center text-sm font-medium text-[var(--text-secondary)] hover:border-[var(--text-secondary)] disabled:opacity-40"
+        >
+          {busy === "cancel" ? "Cancelling…" : "✕ Cancel Pending"}
+        </button>
+
+        <button
+          onClick={() => onEmergencyStop(false)}
+          disabled={!!busy || state?.emergency_stop}
+          className="rounded-xl border border-[var(--accent-red)] bg-[var(--accent-red)]/5 p-4 text-center text-sm font-bold text-[var(--accent-red)] hover:bg-[var(--accent-red)]/10 disabled:opacity-40"
+        >
+          {busy === "estop" ? "Stopping…" : "⚠️ EMERGENCY STOP"}
+        </button>
+      </div>
+
+      {/* Open positions (§80) */}
+      <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-6">
+        <h3 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          Open Positions{" "}
+          {positions ? `(${positions.total})` : ""}
+        </h3>
+        {!positions ? (
+          <p className="mt-4 py-6 text-center text-sm text-[var(--text-muted)]">
+            Loading…
+          </p>
+        ) : positions.total === 0 ? (
+          <p className="mt-4 py-6 text-center text-sm text-[var(--text-muted)]">
+            No open positions. Positions appear once PAPER or SHADOW mode
+            produces a copied trade.
+          </p>
+        ) : (
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-[var(--border-color)] text-left text-xs uppercase text-[var(--text-muted)]">
+                  <th className="pb-2">Token</th>
+                  <th className="pb-2">Entry</th>
+                  <th className="pb-2">Value</th>
+                  <th className="pb-2">P&L</th>
+                  <th className="pb-2">Mode</th>
+                </tr>
+              </thead>
+              <tbody>
+                {positions.positions.map((p) => {
+                  const row = p as Record<string, string | number | boolean | null>;
+                  return (
+                    <tr
+                      key={String(row.id)}
+                      className="border-b border-[var(--border-color)]/50"
+                    >
+                      <td className="py-2 font-mono text-xs">
+                        {String(row.token_symbol ?? row.token_address).slice(0, 12)}
+                      </td>
+                      <td className="py-2">{String(row.entry_price_usd ?? "—")}</td>
+                      <td className="py-2">{String(row.entry_value_usd ?? "—")}</td>
+                      <td className="py-2">{String(row.return_pct ?? "—")}</td>
+                      <td className="py-2 text-xs">
+                        {row.is_paper ? "PAPER" : "LIVE"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Recent decisions */}
+      <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-6">
+        <h3 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          Recent Decisions
+        </h3>
+        {!decisions ? (
+          <p className="mt-4 py-6 text-center text-sm text-[var(--text-muted)]">
+            Loading…
+          </p>
+        ) : decisions.decisions.length === 0 ? (
+          <p className="mt-4 py-6 text-center text-sm text-[var(--text-muted)]">
+            No decisions yet. Decisions require the live wallet listener, which
+            needs a Helius API key to be configured.
+          </p>
+        ) : (
+          <div className="mt-4 space-y-2">
+            {decisions.decisions.map((d) => (
+              <div
+                key={d.id}
+                className="flex items-center justify-between rounded-lg border border-[var(--border-color)] px-3 py-2 text-sm"
+              >
+                <span className="font-mono text-xs">
+                  {d.wallet_address.slice(0, 6)}… {d.side} {d.token_symbol}
+                </span>
+                <span
+                  className={cn(
+                    "rounded px-2 py-0.5 text-xs font-bold",
+                    d.outcome === "COPY"
+                      ? "bg-[var(--accent-green)]/15 text-[var(--accent-green)]"
+                      : "bg-[var(--accent-red)]/15 text-[var(--accent-red)]"
+                  )}
+                >
+                  {d.outcome} {d.copy_score != null && `· ${d.copy_score}`}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* LIVE confirmation dialog (§76) */}
+      {confirmLive && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-xl border border-[var(--accent-red)] bg-[var(--bg-card)] p-6">
+            <h3 className="text-lg font-bold text-[var(--accent-red)]">
+              ⚠️ LIVE TRADING
+            </h3>
+            <p className="mt-3 text-sm text-[var(--text-secondary)]">
+              Enabling LIVE would allow the system to submit real blockchain
+              transactions with real funds.
+            </p>
+            <p className="mt-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] p-3 text-xs text-[var(--text-muted)]">
+              The backend will reject this request: no reviewed secure signer is
+              configured, and historical/paper/shadow validation has not been
+              completed (§109, §120). This dialog is shown so the guard is
+              visible rather than hidden.
+            </p>
+            <div className="mt-5 flex gap-3">
+              <button
+                onClick={() => setConfirmLive(false)}
+                className="flex-1 rounded-lg border border-[var(--border-color)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)]"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={async () => {
+                  setConfirmLive(false);
+                  await run("mode-LIVE", () => setTradingMode("LIVE", true));
+                }}
+                className="flex-1 rounded-lg border border-[var(--accent-red)] bg-[var(--accent-red)]/10 px-4 py-2 text-sm font-bold text-[var(--accent-red)]"
+              >
+                Attempt Enable
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

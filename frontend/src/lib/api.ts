@@ -1,0 +1,369 @@
+/**
+ * API client for the Wallet Autopilot backend.
+ *
+ * Every function here hits the real backend. If the backend is down or an
+ * endpoint fails, the error propagates so the UI can show it — the UI must
+ * never silently fall back to fabricated data (spec §93, §114).
+ */
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function fetchAPI<T>(path: string, options?: RequestInit): Promise<T> {
+  const url = `${API_BASE}${path}`;
+  let res: Response;
+
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers: { "Content-Type": "application/json", ...options?.headers },
+    });
+  } catch {
+    throw new ApiError(
+      `Cannot reach the backend at ${API_BASE}. Is it running?`,
+      0
+    );
+  }
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new ApiError(body.detail || `API error ${res.status}`, res.status);
+  }
+
+  return res.json();
+}
+
+/** SWR fetcher. */
+export const fetcher = <T,>(path: string) => fetchAPI<T>(path);
+
+// ── Health ──────────────────────────────────────────────────────────
+
+export interface ComponentHealth {
+  status: string;
+  detail?: string | null;
+  latency_ms?: number | null;
+}
+
+export interface DetailedHealth {
+  status: string;
+  components: Record<string, ComponentHealth>;
+  config: Record<string, unknown>;
+}
+
+export const getDetailedHealth = () =>
+  fetchAPI<DetailedHealth>("/api/health/detailed");
+
+// ── Trading runtime state ───────────────────────────────────────────
+
+export interface TradingState {
+  mode: "OFF" | "PAPER" | "SHADOW" | "LIVE";
+  is_paused: boolean;
+  emergency_stop: boolean;
+  emergency_stopped_at: string | null;
+  emergency_stop_reason: string | null;
+  can_open_new_trades: boolean;
+  blocking_reasons: string[];
+  previous_mode: string | null;
+  last_mode_change_at: string | null;
+}
+
+export const getTradingState = () =>
+  fetchAPI<TradingState>("/api/trading/mode");
+
+export const setTradingMode = (mode: string, confirm = false) =>
+  fetchAPI<TradingState>("/api/trading/mode", {
+    method: "POST",
+    body: JSON.stringify({ mode, confirm }),
+  });
+
+export const pauseTrading = () =>
+  fetchAPI<TradingState>("/api/trading/pause", { method: "POST" });
+
+export const resumeTrading = () =>
+  fetchAPI<TradingState>("/api/trading/resume", { method: "POST" });
+
+export interface EmergencyStopResult {
+  status: string;
+  new_entries: string;
+  state: TradingState;
+  pending_intents_cancelled: number;
+  open_positions: number;
+  close_positions: {
+    requested: boolean;
+    status: string;
+    positions_still_open?: number;
+    message: string;
+  } | null;
+  message: string;
+}
+
+export const emergencyStop = (closePositions = false, reason?: string) =>
+  fetchAPI<EmergencyStopResult>("/api/trading/emergency-stop", {
+    method: "POST",
+    body: JSON.stringify({ close_positions: closePositions, reason }),
+  });
+
+export const clearEmergencyStop = () =>
+  fetchAPI<TradingState>("/api/trading/emergency-stop/clear", {
+    method: "POST",
+  });
+
+export const cancelPending = () =>
+  fetchAPI<{ status: string; cancelled: number; message: string }>(
+    "/api/trading/cancel-pending",
+    { method: "POST" }
+  );
+
+// ── Portfolio ───────────────────────────────────────────────────────
+
+export interface PortfolioOverview {
+  total_equity_usd: number | null;
+  daily_pnl_usd: number | null;
+  total_pnl_usd: number | null;
+  drawdown_pct: number | null;
+  exposure_pct: number | null;
+  equity_available: boolean;
+  equity_unavailable_reason: string;
+  open_positions: number;
+  today_signals: number;
+  today_trades: number;
+  today_copies: number;
+  today_skips: number;
+  tracked_wallets: number;
+  active_wallets: number;
+  risk_events_today: number;
+  system_status: string;
+  trading_mode: string;
+  is_paused: boolean;
+  emergency_stop: boolean;
+}
+
+export const getPortfolioOverview = () =>
+  fetchAPI<PortfolioOverview>("/api/portfolio/overview");
+
+export const getRiskOverview = () =>
+  fetchAPI<{
+    total_exposure_pct: number;
+    daily_loss_pct: number;
+    risk_events_today: number;
+    limits: Record<string, number>;
+  }>("/api/portfolio/risk");
+
+// ── Wallets ─────────────────────────────────────────────────────────
+
+export interface TrackedWallet {
+  id: string;
+  address: string;
+  label: string | null;
+  status: string;
+  is_active: boolean;
+  history_ingested: boolean;
+  total_transactions: number;
+  skill_score: number | null;
+  win_rate: number | null;
+  total_pnl_sol: number | null;
+  created_at: string;
+}
+
+export const getTrackedWallets = () =>
+  fetchAPI<{ wallets: TrackedWallet[]; total: number }>("/api/wallets");
+
+export const addTrackedWallet = (address: string, label?: string) =>
+  fetchAPI<TrackedWallet>("/api/wallets", {
+    method: "POST",
+    body: JSON.stringify({ address, label: label || null }),
+  });
+
+export const getWalletDetail = (walletId: string) =>
+  fetchAPI<{
+    wallet: TrackedWallet;
+    metrics: Record<string, unknown> | null;
+    profile: Record<string, unknown> | null;
+    recent_trades: Record<string, unknown>[];
+  }>(`/api/wallets/${walletId}`);
+
+export const updateWalletStatus = (walletId: string, status: string) =>
+  fetchAPI<{ message: string }>(`/api/wallets/${walletId}/status`, {
+    method: "PATCH",
+    body: JSON.stringify({ status }),
+  });
+
+export const removeWallet = (walletId: string) =>
+  fetchAPI<{ message: string }>(`/api/wallets/${walletId}`, {
+    method: "DELETE",
+  });
+
+export const triggerIngestion = (walletId: string) =>
+  fetchAPI<{ message: string; wallet_id: string }>(
+    `/api/wallets/${walletId}/ingest`,
+    { method: "POST" }
+  );
+
+// ── Positions / history / decisions ─────────────────────────────────
+
+export const getOpenPositions = () =>
+  fetchAPI<{ positions: Record<string, unknown>[]; total: number }>(
+    "/api/trading/positions"
+  );
+
+export const getTradeHistory = (limit = 50) =>
+  fetchAPI<{ trades: Record<string, unknown>[]; total: number }>(
+    `/api/trading/history?limit=${limit}`
+  );
+
+export interface DecisionRow {
+  id: string;
+  wallet_address: string;
+  token_address: string;
+  token_symbol: string | null;
+  side: string;
+  outcome: string;
+  copy_score: number | null;
+  entry_deviation_pct: number | null;
+  reasons: string[] | null;
+  risk_verdict: string | null;
+  created_at: string | null;
+}
+
+export const getRecentDecisions = (limit = 50) =>
+  fetchAPI<{ decisions: DecisionRow[]; total: number }>(
+    `/api/trading/decisions?limit=${limit}`
+  );
+
+// ── Backtests ───────────────────────────────────────────────────────
+
+export interface BacktestRow {
+  id: string;
+  name: string | null;
+  status: string;
+  copy_mode: string;
+  wallet_addresses: string[];
+  initial_capital_usd: number;
+  date_range_start: string | null;
+  date_range_end: string | null;
+  created_at: string | null;
+}
+
+export interface BacktestConfigInput {
+  wallet_addresses: string[];
+  date_range_start: string;
+  date_range_end: string;
+  // Units are explicit — supply SOL, or USD with a rate (§19).
+  initial_capital_sol?: number;
+  initial_capital_usd?: number;
+  sol_usd_rate?: number;
+  copy_mode?: string;
+  latency_seconds?: number;
+  slippage_bps?: number;
+  fee_bps?: number;
+  name?: string;
+}
+
+export const createBacktest = (config: BacktestConfigInput) =>
+  fetchAPI<{ id: string; status: string; message?: string }>("/api/backtests", {
+    method: "POST",
+    body: JSON.stringify(config),
+  });
+
+export interface BacktestMetrics {
+  total_return_pct: number | null;
+  net_pnl: number | null;
+  win_rate: number | null;
+  total_source_trades: number | null;
+  copied_trades: number | null;
+  skipped_trades: number | null;
+  max_drawdown_pct: number | null;
+  profit_factor: number | null;
+  expectancy: number | null;
+  avg_entry_deviation_pct: number | null;
+  avg_execution_drag_pct: number | null;
+  final_capital_sol: number | null;
+  avg_slippage_bps: number | null;
+  avg_detection_latency_ms: number | null;
+  failed_trade_rate: number | null;
+}
+
+export interface BacktestResult {
+  id: string;
+  name: string | null;
+  status: "queued" | "running" | "completed" | "failed";
+  metrics: BacktestMetrics | null;
+  error: string | null;
+  progress?: {
+    stage: string | null;
+    progress_pct: number | null;
+    processed_trades: number | null;
+    total_trades: number | null;
+  };
+  data_quality_score?: number | null;
+  data_quality_details?: Record<string, unknown>;
+  initial_capital_sol?: number | null;
+  initial_capital_usd?: number | null;
+  sol_usd_rate?: number | null;
+  equity_curve_points?: { timestamp: string; equity_sol: number; drawdown_pct: number }[];
+  config?: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export const getBacktestResult = (id: string) =>
+  fetchAPI<BacktestResult>(`/api/backtests/${id}`);
+
+export interface StrategyComparison {
+  return_pct: number | null;
+  final_capital_sol: number | null;
+  trades: number | null;
+  copied: number | null;
+  skipped: number | null;
+  settled: number | null;
+  unsettled: number | null;
+  missing_data: number | null;
+  cohort_return_pct: number | null;
+  cohort_win_rate: number | null;
+  cohort_max_drawdown_pct: number | null;
+  is_theoretical_bound: boolean;
+}
+
+export interface BacktestComparison {
+  backtest_id: string;
+  status: string;
+  strategies: Record<string, StrategyComparison> | null;
+  common_cohort_size?: number | null;
+  cohort_limitation?: string | null;
+  skip_analysis?: Record<string, Record<string, unknown>> | null;
+  interpretation?: string | null;
+  headline_warning?: string | null;
+  message?: string;
+}
+
+export const getBacktestComparison = (id: string) =>
+  fetchAPI<BacktestComparison>(`/api/backtests/${id}/comparison`);
+
+export interface BacktestTradeRow {
+  id: string;
+  token_address: string;
+  token_symbol: string | null;
+  source_entry_price: number | null;
+  source_exit_price: number | null;
+  simulated_entry_price: number | null;
+  simulated_exit_price: number | null;
+  source_return_pct: number | null;
+  simulated_return_pct: number | null;
+  decision: string;
+  source_entry_time: string | null;
+}
+
+export const getBacktestTrades = (id: string, limit = 100, offset = 0) =>
+  fetchAPI<{ trades: BacktestTradeRow[]; total: number }>(
+    `/api/backtests/${id}/trades?limit=${limit}&offset=${offset}`
+  );
+
+export const getBacktests = () =>
+  fetchAPI<{ backtests: BacktestRow[]; total: number }>("/api/backtests");

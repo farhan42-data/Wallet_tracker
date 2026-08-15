@@ -1,0 +1,626 @@
+"""Historical delayed-copy backtest engine (§49-§54, §101-§103).
+
+For every source trade this reconstructs *our hypothetical trade*:
+
+    source entry (real print)
+      → detection delay
+      → our executable price (a real later print, never a formula)
+      → slippage + fees
+      → source exit
+      → our exit
+      → net P&L and attribution
+
+Never copies the source's reported P&L (§49). Never fabricates a price:
+when no usable print exists the trade is recorded as MISSING and excluded
+from the equity curve (§50).
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from statistics import median
+from typing import Optional, List, Dict
+
+from sqlalchemy import select, delete
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.logging import get_logger
+from app.models.transaction import WalletTrade, DataQuality
+from app.models.backtest import BacktestRun, BacktestTrade, BacktestMetrics
+from app.models.wallet import TrackedWallet, WalletMetrics
+from app.services.intelligence.price_series import (
+    TokenPriceSeries,
+    build_price_series,
+)
+from app.services.replay.cohort import compare_strategies
+from app.services.intelligence.snapshot import build_snapshot, load_wallet_trades
+
+logger = get_logger(__name__)
+
+# Counterfactual scenarios (§53)
+MODE_PERFECT = "perfect"            # enter at the source's own price
+MODE_NAIVE = "naive_delayed"        # copy everything, after delay
+MODE_INTELLIGENT = "intelligent"    # COPY/SKIP filtering, after delay
+MODE_CONSERVATIVE = "conservative"  # pessimistic costs
+MODE_ADVERSARIAL = "adversarial"    # severe but plausible adverse fills
+
+ALL_MODES = [
+    MODE_PERFECT, MODE_NAIVE, MODE_INTELLIGENT,
+    MODE_CONSERVATIVE, MODE_ADVERSARIAL,
+]
+
+
+@dataclass
+class BacktestConfig:
+    """Fully captured so a run is reproducible (§58)."""
+    copy_mode: str = MODE_INTELLIGENT
+    latency_seconds: float = 2.0
+    slippage_bps: int = 100
+    fee_bps: int = 30
+    initial_capital_sol: float = 10.0
+    position_pct: float = 2.0          # % of equity per position
+    max_entry_deviation_pct: float = 5.0
+    # A favourable move this large is treated as anomalous rather than a gift.
+    max_favourable_deviation_pct: float = 30.0
+    min_liquidity_proxy_sol: float = 1.0
+    min_wallet_score: float = 50.0
+    skip_deteriorating: bool = False
+
+    def multipliers(self) -> tuple:
+        """(slippage, fee) multipliers, scaled by scenario severity."""
+        slip = self.slippage_bps / 10_000.0
+        fee = self.fee_bps / 10_000.0
+        if self.copy_mode == MODE_CONSERVATIVE:
+            slip, fee = slip * 2.0, fee * 1.5
+        elif self.copy_mode == MODE_ADVERSARIAL:
+            slip, fee = slip * 4.0, fee * 2.0
+        return slip, fee
+
+    def effective_latency(self) -> float:
+        if self.copy_mode == MODE_PERFECT:
+            return 0.0
+        if self.copy_mode == MODE_CONSERVATIVE:
+            return self.latency_seconds * 2.0
+        if self.copy_mode == MODE_ADVERSARIAL:
+            return self.latency_seconds * 4.0
+        return self.latency_seconds
+
+
+@dataclass
+class SimulatedTrade:
+    """One source trade and our counterfactual replication of it."""
+    token_address: str
+    source_entry_time: datetime
+    source_entry_price: Optional[float]
+    source_exit_price: Optional[float]
+    source_return_pct: Optional[float]
+    source_value_sol: Optional[float]
+    source_hold_seconds: Optional[int]
+
+    decision: str = "SKIP"
+    decision_reasons: List[str] = field(default_factory=list)
+
+    detected_at: Optional[datetime] = None
+    replica_entry_price: Optional[float] = None
+    replica_exit_price: Optional[float] = None
+    replica_qty: Optional[float] = None
+    replica_position_sol: Optional[float] = None
+    replica_fees_sol: Optional[float] = None
+    replica_slippage_sol: Optional[float] = None
+    replica_pnl_sol: Optional[float] = None
+    replica_return_pct: Optional[float] = None
+
+    entry_deviation_pct: Optional[float] = None
+    execution_drag_pct: Optional[float] = None
+    entry_quality: DataQuality = DataQuality.MISSING
+    exit_quality: DataQuality = DataQuality.MISSING
+    liquidity_proxy_sol: Optional[float] = None
+    source_wallet_address: Optional[str] = None
+    # As-of intelligence captured at decision time (§17, §53).
+    wallet_score_at_entry: Optional[float] = None
+    wallet_trend_at_entry: Optional[str] = None
+    known_trades_at_entry: Optional[int] = None
+
+
+def _decide(
+    trade: WalletTrade,
+    deviation_pct: Optional[float],
+    liquidity: Optional[float],
+    snapshot,
+    cfg: BacktestConfig,
+) -> tuple:
+    """Deterministic COPY/SKIP for the intelligent scenario (§53 C).
+
+    The other scenarios do not filter; only `intelligent` selects.
+    """
+    reasons: List[str] = []
+
+    if cfg.copy_mode != MODE_INTELLIGENT:
+        return "COPY", ["Scenario copies all eligible trades."]
+
+    if deviation_pct is None:
+        return "SKIP", ["No executable price at our detection time."]
+    # §25: only ADVERSE movement should be punished. A negative deviation
+    # means the price fell after the source bought, so we enter cheaper than
+    # they did — that is favourable, not a reason to skip. Guard the
+    # magnitude of adverse moves, and bound favourable ones separately
+    # because an extreme drop usually signals something broke.
+    if deviation_pct > cfg.max_entry_deviation_pct:
+        return "SKIP", [
+            f"Price moved +{deviation_pct:.2f}% against us before we could "
+            f"enter (limit +{cfg.max_entry_deviation_pct}%)."
+        ]
+    if deviation_pct < -cfg.max_favourable_deviation_pct:
+        return "SKIP", [
+            f"Price collapsed {deviation_pct:.2f}% immediately after the "
+            f"source entry — a drop that large usually means the source is "
+            f"exiting into us or liquidity vanished, not a discount."
+        ]
+    if liquidity is not None and liquidity < cfg.min_liquidity_proxy_sol:
+        return "SKIP", [
+            f"Traded volume around entry ({liquidity:.2f} SOL) below "
+            f"{cfg.min_liquidity_proxy_sol} SOL threshold."
+        ]
+    # §17/§18: the score used here is computed AS OF this trade's entry
+    # time, from outcomes already known then — never today's score.
+    if snapshot is not None and snapshot.is_scorable:
+        if snapshot.overall_score < cfg.min_wallet_score:
+            return "SKIP", [
+                f"Wallet score {snapshot.overall_score:.0f} as of "
+                f"{snapshot.as_of:%Y-%m-%d %H:%M} is below "
+                f"{cfg.min_wallet_score:.0f}."
+            ]
+        if snapshot.trend == "DETERIORATING" and cfg.skip_deteriorating:
+            return "SKIP", [
+                "Wallet edge was deteriorating at this point in its history."
+            ]
+
+    reasons.append(f"Entry deviation {deviation_pct:+.2f}% within tolerance.")
+    if liquidity is not None:
+        reasons.append(f"Volume proxy {liquidity:.2f} SOL at entry.")
+    if snapshot is not None and snapshot.is_scorable:
+        reasons.append(
+            f"Wallet score {snapshot.overall_score:.0f} as of entry "
+            f"({snapshot.completed_trades} completed trades known, "
+            f"trend {snapshot.trend})."
+        )
+    else:
+        reasons.append(
+            "No wallet score was computable at this point in history "
+            "(insufficient prior completed trades)."
+        )
+    return "COPY", reasons
+
+
+def _simulate_perfect(trade, sim, cfg) -> "SimulatedTrade":
+    """Theoretical upper bound: the source's exact entry and exit (§24).
+
+    Explicitly NOT realistic execution. Reported as PERFECT / THEORETICAL
+    UPPER BOUND so it is never mistaken for an achievable result.
+    """
+    sim.detected_at = trade.entry_time
+    sim.entry_quality = DataQuality.EXACT
+    sim.entry_deviation_pct = 0.0
+    sim.decision = "COPY"
+    sim.decision_reasons = [
+        "PERFECT / THEORETICAL UPPER BOUND: entered at the source's own "
+        "price with zero latency, slippage and fees. Not achievable."
+    ]
+    sim.replica_entry_price = trade.entry_price_sol
+    sim.replica_position_sol = cfg.initial_capital_sol * (cfg.position_pct / 100.0)
+    sim.replica_qty = sim.replica_position_sol / trade.entry_price_sol
+    sim.replica_fees_sol = 0.0
+    sim.replica_slippage_sol = 0.0
+
+    if trade.exit_time is None or trade.exit_price_sol is None:
+        sim.exit_quality = DataQuality.MISSING
+        sim.decision_reasons.append("Source position still open — no exit.")
+        return sim
+
+    sim.exit_quality = DataQuality.EXACT
+    sim.replica_exit_price = trade.exit_price_sol
+    sim.replica_pnl_sol = sim.replica_qty * trade.exit_price_sol - sim.replica_position_sol
+    sim.replica_return_pct = (
+        sim.replica_pnl_sol / sim.replica_position_sol * 100.0
+    ) if sim.replica_position_sol else None
+    if trade.return_pct is not None and sim.replica_return_pct is not None:
+        sim.execution_drag_pct = sim.replica_return_pct - trade.return_pct
+    return sim
+
+
+def simulate_trade(
+    trade: WalletTrade,
+    series: Optional[TokenPriceSeries],
+    cfg: BacktestConfig,
+    snapshot=None,
+) -> SimulatedTrade:
+    """Reconstruct our hypothetical execution of one source trade (§52)."""
+    sim = SimulatedTrade(
+        source_wallet_address=getattr(trade, "wallet_address", None),
+        token_address=trade.token_address,
+        source_entry_time=trade.entry_time,
+        source_entry_price=trade.entry_price_sol,
+        source_exit_price=trade.exit_price_sol,
+        source_return_pct=trade.return_pct,
+        source_value_sol=trade.entry_value_sol,
+        source_hold_seconds=trade.hold_duration_seconds,
+    )
+
+    if series is None or trade.entry_price_sol is None:
+        sim.decision = "SKIP"
+        sim.decision_reasons = ["No historical price series for this token."]
+        return sim
+
+    # §5/§24: PERFECT is a theoretical upper bound — the source's own fill,
+    # with no latency, slippage, fees or price-discovery assumption. Running
+    # it through the reconstructed price series (as before) made the
+    # "perfect" benchmark depend on data quality, which defeats its purpose.
+    if cfg.copy_mode == MODE_PERFECT:
+        return _simulate_perfect(trade, sim, cfg)
+
+    latency = cfg.effective_latency()
+    sim.detected_at = trade.entry_time + timedelta(seconds=latency)
+
+    # Our executable entry: a real print at/after detection.
+    entry_lookup = series.price_at(sim.detected_at)
+    sim.entry_quality = entry_lookup.quality
+    sim.liquidity_proxy_sol = series.liquidity_proxy_sol(trade.entry_time)
+
+    if entry_lookup.price_sol is None:
+        sim.decision = "SKIP"
+        sim.decision_reasons = [
+            entry_lookup.note or "No executable price after detection delay."
+        ]
+        return sim
+
+    raw_entry = entry_lookup.price_sol
+    sim.entry_deviation_pct = (
+        (raw_entry - trade.entry_price_sol) / trade.entry_price_sol * 100.0
+    )
+
+    decision, reasons = _decide(
+        trade, sim.entry_deviation_pct, sim.liquidity_proxy_sol, snapshot, cfg
+    )
+    if snapshot is not None:
+        sim.wallet_score_at_entry = snapshot.overall_score
+        sim.wallet_trend_at_entry = snapshot.trend
+        sim.known_trades_at_entry = snapshot.completed_trades
+    sim.decision = decision
+    sim.decision_reasons = reasons
+    if decision != "COPY":
+        return sim
+
+    slip, fee = cfg.multipliers()
+
+    # We buy: slippage pushes our fill up.
+    fill_entry = raw_entry * (1 + slip)
+    sim.replica_entry_price = fill_entry
+
+    position_sol = cfg.initial_capital_sol * (cfg.position_pct / 100.0)
+    entry_fee = position_sol * fee
+    qty = (position_sol - entry_fee) / fill_entry
+
+    sim.replica_position_sol = position_sol
+    sim.replica_qty = qty
+    sim.replica_slippage_sol = position_sol * slip
+
+    # Our exit mirrors the source's exit timing, plus the same latency.
+    if trade.exit_time is None or trade.exit_price_sol is None:
+        sim.decision_reasons.append(
+            "Source position still open — no exit simulated."
+        )
+        sim.exit_quality = DataQuality.MISSING
+        return sim
+
+    exit_lookup = series.price_at(trade.exit_time + timedelta(seconds=latency))
+    sim.exit_quality = exit_lookup.quality
+    if exit_lookup.price_sol is None:
+        sim.decision_reasons.append(
+            exit_lookup.note or "No executable price at exit time."
+        )
+        return sim
+
+    # We sell: slippage pushes our fill down.
+    fill_exit = exit_lookup.price_sol * (1 - slip)
+    sim.replica_exit_price = fill_exit
+
+    gross_out = qty * fill_exit
+    exit_fee = gross_out * fee
+    net_out = gross_out - exit_fee
+
+    sim.replica_fees_sol = entry_fee + exit_fee
+    sim.replica_pnl_sol = net_out - position_sol
+    sim.replica_return_pct = (sim.replica_pnl_sol / position_sol) * 100.0
+
+    if trade.return_pct is not None:
+        sim.execution_drag_pct = sim.replica_return_pct - trade.return_pct
+
+    return sim
+
+
+async def run_backtest(
+    db: AsyncSession,
+    run: BacktestRun,
+    cfg: BacktestConfig,
+) -> dict:
+    """Execute a backtest against persisted historical evidence."""
+    wallets = (await db.execute(
+        select(TrackedWallet).where(
+            TrackedWallet.address.in_(run.wallet_addresses)
+        )
+    )).scalars().all()
+
+    if not wallets:
+        raise ValueError(
+            f"None of the requested wallets are tracked: {run.wallet_addresses}"
+        )
+
+    wallet_ids = [w.id for w in wallets]
+
+
+    trades = (await db.execute(
+        select(WalletTrade)
+        .where(
+            WalletTrade.wallet_id.in_(wallet_ids),
+            WalletTrade.entry_time >= run.date_range_start,
+            WalletTrade.entry_time <= run.date_range_end,
+        )
+        .order_by(WalletTrade.entry_time.asc())
+    )).scalars().all()
+
+    if not trades:
+        raise ValueError(
+            "No reconstructed trades in the requested date range. "
+            "Run ingestion and analysis for these wallets first."
+        )
+
+    tokens = sorted({t.token_address for t in trades})
+    series_map = await build_price_series(db, tokens)
+
+    # §17: intelligence is recomputed AS OF each trade's entry, from the
+    # wallet's own prior completed trades only. Loading a single current
+    # score and reusing it would leak future outcomes backwards.
+    trades_by_wallet: Dict[uuid.UUID, List[WalletTrade]] = {}
+    for t in trades:
+        trades_by_wallet.setdefault(t.wallet_id, []).append(t)
+
+    full_history: Dict[uuid.UUID, List[WalletTrade]] = {}
+    for w in wallets:
+        full_history[w.id] = await load_wallet_trades(db, w.id)
+
+    sims: List[SimulatedTrade] = []
+    for t in trades:
+        snapshot = build_snapshot(
+            t.wallet_address,
+            full_history.get(t.wallet_id, []),
+            as_of=t.entry_time,
+        )
+        sims.append(
+            simulate_trade(t, series_map.get(t.token_address), cfg, snapshot)
+        )
+
+    # ── Aggregate ────────────────────────────────────────────────────
+    copied = [s for s in sims if s.decision == "COPY"]
+    skipped = [s for s in sims if s.decision != "COPY"]
+    settled = [s for s in copied if s.replica_pnl_sol is not None]
+
+    equity = cfg.initial_capital_sol
+    equity_curve = []
+    peak = equity
+    max_dd = 0.0
+
+    for s in sorted(settled, key=lambda x: x.source_entry_time):
+        equity += s.replica_pnl_sol
+        peak = max(peak, equity)
+        dd = ((peak - equity) / peak * 100.0) if peak > 0 else 0.0
+        max_dd = max(max_dd, dd)
+        equity_curve.append({
+            "timestamp": s.source_entry_time.isoformat(),
+            "equity_sol": round(equity, 8),
+            "drawdown_pct": round(dd, 4),
+        })
+
+    wins = [s for s in settled if s.replica_pnl_sol > 0]
+    losses = [s for s in settled if s.replica_pnl_sol <= 0]
+    gross_win = sum(s.replica_pnl_sol for s in wins)
+    gross_loss = abs(sum(s.replica_pnl_sol for s in losses))
+
+    returns = [s.replica_return_pct for s in settled if s.replica_return_pct is not None]
+    deviations = [s.entry_deviation_pct for s in copied if s.entry_deviation_pct is not None]
+    drags = [s.execution_drag_pct for s in settled if s.execution_drag_pct is not None]
+
+    # Data quality (§57)
+    total = len(sims)
+    exact = sum(1 for s in sims if s.entry_quality == DataQuality.EXACT)
+    estimated = sum(1 for s in sims if s.entry_quality == DataQuality.ESTIMATED)
+    missing = sum(1 for s in sims if s.entry_quality == DataQuality.MISSING)
+    quality_score = round((exact + 0.5 * estimated) / total * 100.0, 1) if total else 0.0
+
+    net_pnl = equity - cfg.initial_capital_sol
+
+    # ── Persist trades ───────────────────────────────────────────────
+    await db.execute(
+        delete(BacktestTrade).where(BacktestTrade.backtest_run_id == run.id)
+    )
+    for s in sims:
+        db.add(BacktestTrade(
+            backtest_run_id=run.id,
+            # §6: never collapse multi-wallet runs onto the first address.
+            source_wallet_address=s.source_wallet_address,
+            token_address=s.token_address,
+            source_entry_time=s.source_entry_time,
+            source_entry_price=s.source_entry_price,
+            source_exit_price=s.source_exit_price,
+            source_position_value=s.source_value_sol,
+            source_hold_time_seconds=s.source_hold_seconds,
+            source_return_pct=s.source_return_pct,
+            decision=s.decision,
+            decision_reasons=s.decision_reasons,
+            detected_at=s.detected_at,
+            simulated_entry_price=s.replica_entry_price,
+            simulated_entry_quantity=s.replica_qty,
+            simulated_position_value=s.replica_position_sol,
+            simulated_fees=s.replica_fees_sol,
+            simulated_slippage=s.replica_slippage_sol,
+            simulated_exit_price=s.replica_exit_price,
+            simulated_pnl=s.replica_pnl_sol,
+            simulated_return_pct=s.replica_return_pct,
+            entry_deviation_pct=s.entry_deviation_pct,
+            execution_drag_pct=s.execution_drag_pct,
+            liquidity_at_entry=s.liquidity_proxy_sol,
+        ))
+
+    # ── Persist metrics ──────────────────────────────────────────────
+    await db.execute(
+        delete(BacktestMetrics).where(BacktestMetrics.backtest_run_id == run.id)
+    )
+    metrics = BacktestMetrics(
+        backtest_run_id=run.id,
+        total_source_trades=total,
+        eligible_trades=total - sum(
+            1 for s in sims if s.entry_quality == DataQuality.MISSING
+        ),
+        copied_trades=len(copied),
+        skipped_trades=len(skipped),
+        initial_capital=cfg.initial_capital_sol,
+        final_capital=equity,
+        net_pnl=net_pnl,
+        total_return_pct=(net_pnl / cfg.initial_capital_sol * 100.0)
+        if cfg.initial_capital_sol else None,
+        win_rate=(len(wins) / len(settled) * 100.0) if settled else None,
+        profit_factor=(gross_win / gross_loss) if gross_loss > 0 else (
+            999.0 if gross_win > 0 else None
+        ),
+        expectancy=(sum(returns) / len(returns)) if returns else None,
+        avg_trade_return_pct=(sum(returns) / len(returns)) if returns else None,
+        median_trade_return_pct=median(returns) if returns else None,
+        max_drawdown_pct=max_dd,
+        avg_detection_latency_ms=cfg.effective_latency() * 1000.0,
+        avg_slippage_bps=float(cfg.slippage_bps),
+        avg_entry_deviation_pct=(sum(deviations) / len(deviations)) if deviations else None,
+        avg_execution_drag_pct=(sum(drags) / len(drags)) if drags else None,
+        failed_trade_rate=(missing / total * 100.0) if total else None,
+        equity_curve=equity_curve,
+    )
+    db.add(metrics)
+
+    run.status = "completed"
+    run.data_quality_score = quality_score
+    run.data_quality_details = {
+        "exact_entries": exact,
+        "estimated_entries": estimated,
+        "missing_entries": missing,
+        "total_source_trades": total,
+        "warning": (
+            "Backtest confidence is LOW because a large share of entries "
+            "lacked exact historical price prints."
+            if quality_score < 70 else None
+        ),
+    }
+    await db.flush()
+
+    return {
+        "backtest_id": str(run.id),
+        "copy_mode": cfg.copy_mode,
+        "total_source_trades": total,
+        "copied": len(copied),
+        "skipped": len(skipped),
+        "settled": len(settled),
+        "initial_capital_sol": cfg.initial_capital_sol,
+        "final_capital_sol": round(equity, 6),
+        "net_pnl_sol": round(net_pnl, 6),
+        "total_return_pct": round(net_pnl / cfg.initial_capital_sol * 100.0, 3)
+        if cfg.initial_capital_sol else None,
+        "win_rate": round(len(wins) / len(settled) * 100.0, 2) if settled else None,
+        "max_drawdown_pct": round(max_dd, 3),
+        "avg_entry_deviation_pct": round(sum(deviations) / len(deviations), 3)
+        if deviations else None,
+        "data_quality_score": quality_score,
+    }
+
+
+async def run_scenario_comparison(
+    db: AsyncSession,
+    run: BacktestRun,
+    base_cfg: BacktestConfig,
+) -> dict:
+    """Run every counterfactual scenario and compare them properly (§53, §15).
+
+    Each scenario is simulated over the *same* source trades, then compared
+    two ways:
+
+      - headline: each strategy's own full result (NOT comparable across
+        strategies, because trade counts differ)
+      - common cohort: only opportunities every strategy copied and settled,
+        which is the only like-for-like comparison
+
+    Full accounting is reported so the difference is never hidden.
+    """
+    trades = (await db.execute(
+        select(WalletTrade).where(
+            WalletTrade.wallet_address.in_(run.wallet_addresses),
+            WalletTrade.entry_time >= run.date_range_start,
+            WalletTrade.entry_time <= run.date_range_end,
+        ).order_by(WalletTrade.entry_time.asc())
+    )).scalars().all()
+
+    if not trades:
+        return {"error": "No reconstructed trades in range."}
+
+    tokens = sorted({t.token_address for t in trades})
+    series_map = await build_price_series(db, tokens)
+
+    # Skill scores, resolved once, used by the intelligent scenario.
+    # As-of snapshots, computed once per trade and shared across scenarios
+    # so every strategy sees exactly the same information (§18).
+    history_by_wallet: Dict[uuid.UUID, List[WalletTrade]] = {}
+    for addr in run.wallet_addresses:
+        w = (await db.execute(
+            select(TrackedWallet).where(TrackedWallet.address == addr)
+        )).scalar_one_or_none()
+        if w:
+            history_by_wallet[w.id] = await load_wallet_trades(db, w.id)
+
+    snapshots = {
+        t.id: build_snapshot(
+            t.wallet_address,
+            history_by_wallet.get(t.wallet_id, []),
+            as_of=t.entry_time,
+        )
+        for t in trades
+    }
+
+    runs: Dict[str, List[SimulatedTrade]] = {}
+    headline: Dict[str, dict] = {}
+
+    for mode in ALL_MODES:
+        cfg = BacktestConfig(**{**base_cfg.__dict__, "copy_mode": mode})
+        sims: List[SimulatedTrade] = []
+        equity = cfg.initial_capital_sol
+
+        for t in trades:
+            sim = simulate_trade(
+                t, series_map.get(t.token_address), cfg, snapshots.get(t.id)
+            )
+            sims.append(sim)
+            if sim.replica_pnl_sol is not None:
+                equity += sim.replica_pnl_sol
+
+        runs[mode] = sims
+        headline[mode] = {
+            "final_capital_sol": round(equity, 6),
+            "total_return_pct": round(
+                (equity - cfg.initial_capital_sol) / cfg.initial_capital_sol * 100.0, 3
+            ),
+        }
+
+    comparison = compare_strategies(runs, base_cfg.initial_capital_sol)
+    comparison["headline"] = headline
+    comparison["headline_warning"] = (
+        "Headline returns are NOT comparable across strategies — each acted "
+        "on a different number of trades. Use cohort_results for a "
+        "like-for-like comparison (§15)."
+    )
+    return comparison
