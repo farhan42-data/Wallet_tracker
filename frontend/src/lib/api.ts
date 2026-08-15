@@ -367,3 +367,86 @@ export const getBacktestTrades = (id: string, limit = 100, offset = 0) =>
 
 export const getBacktests = () =>
   fetchAPI<{ backtests: BacktestRow[]; total: number }>("/api/backtests");
+
+// ── Live Activity (Phase 1 / ISSUE-04) ──────────────────────────────
+
+export interface ActivityEvent {
+  event_id: string;
+  timestamp: string | null;
+  block_time: string | null;
+  wallet: string;
+  signature: string;
+  token: string;
+  token_symbol: string | null;
+  side: string;
+  source_price_sol: number | null;
+  source_quantity: number | null;
+  entry_deviation_pct: number | null;
+  value_sol: number | null;
+  dex: string | null;
+  wallet_score: number | null;
+  copy_score: number | null;
+  confidence: number | null;
+  decision: string | null;
+  decision_reasons: string[] | null;
+  risk_verdict: string | null;
+  risk_reasons: string[] | null;
+  risk_event_id: string | null;
+  trade_intent: { id: string; state: string; amount_sol: number | null } | null;
+  paper_execution: {
+    order_id: string;
+    side: string;
+    fill_price_sol: number | null;
+    observed_price_sol: number | null;
+    quantity: number | null;
+    notional_sol: number | null;
+    fees_sol: number | null;
+    price_quality: string | null;
+  } | null;
+  position: {
+    id: string;
+    is_open: boolean;
+    entry_price_sol: number | null;
+    exit_price_sol: number | null;
+    realized_pnl_sol: number | null;
+    return_pct: number | null;
+    exit_reason: string | null;
+    unrealized_pnl_sol: number | null;
+    mark_quality: string;
+  } | null;
+  detection_latency_ms: number | null;
+  decision_latency_ms: number | null;
+  status: string;
+}
+
+export interface ActivityResponse {
+  events: ActivityEvent[];
+  total_returned: number;
+  next_cursor: string | null;
+  status: "OK" | "NO_DATA";
+  message?: string;
+}
+
+export const getActivity = (limit = 100, filters?: {
+  wallet?: string;
+  decision?: string;
+  side?: string;
+}) => {
+  const p = new URLSearchParams({ limit: String(limit) });
+  if (filters?.wallet) p.set("wallet", filters.wallet);
+  if (filters?.decision) p.set("decision", filters.decision);
+  if (filters?.side) p.set("side", filters.side);
+  return fetchAPI<ActivityResponse>(`/api/activity?${p.toString()}`);
+};
+
+export interface ActivitySummary {
+  signals_total: number;
+  signals_today: number;
+  decisions_total: number;
+  paper_orders_total: number;
+  open_positions: number;
+  status: "OK" | "NO_DATA";
+}
+
+export const getActivitySummary = () =>
+  fetchAPI<ActivitySummary>("/api/activity/summary");

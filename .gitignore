@@ -67,3 +67,4 @@ WALLET_SCORING_SPEC.md
 
 # Env symlink inside backend
 backend/.env
+V8_MASTER_REGISTER.md

@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.core.logging import setup_logging, get_logger
-from app.api.routes import health, wallets, trading, backtests, portfolio
+from app.api.routes import health, wallets, trading, backtests, portfolio, activity
 from app.services.runtime.manager import runtime_manager
 
 logger = get_logger(__name__)
@@ -65,3 +65,4 @@ app.include_router(wallets.router, prefix="/api/wallets", tags=["wallets"])
 app.include_router(trading.router, prefix="/api/trading", tags=["trading"])
 app.include_router(backtests.router, prefix="/api/backtests", tags=["backtests"])
 app.include_router(portfolio.router, prefix="/api/portfolio", tags=["portfolio"])
+app.include_router(activity.router, prefix="/api/activity", tags=["activity"])
