@@ -16,6 +16,7 @@ from app.models.transaction import DataQuality
 from app.services.intelligence.price_series import PricePoint, TokenPriceSeries
 from app.services.replay.backtest_engine import (
     BacktestConfig,
+    _run_portfolio,
     simulate_trade,
     MODE_PERFECT,
     MODE_NAIVE,
@@ -114,22 +115,42 @@ class TestEntryExecution:
 
 
 class TestPnLIsOurOwn:
+    """P&L now comes from the portfolio ledger, not from simulate_trade.
+
+    `simulate_trade` performs price discovery only; sizing, fees and P&L
+    are computed exactly once in `_run_portfolio` and back-filled onto the
+    sim (ISSUE-10 fee ownership). These tests therefore run the ledger.
+    """
+
     def test_replica_pnl_differs_from_source(self):
         """§49: never copy the source's reported P&L."""
         cfg = BacktestConfig(copy_mode=MODE_NAIVE, latency_seconds=60, slippage_bps=200)
         sim = simulate_trade(FakeTrade(return_pct=100.0), dense_series(), cfg, FakeSnapshot(80))
+        _run_portfolio([sim], cfg)
         assert sim.replica_return_pct is not None
         assert sim.replica_return_pct != sim.source_return_pct
 
     def test_execution_drag_is_negative_when_delayed(self):
         cfg = BacktestConfig(copy_mode=MODE_NAIVE, latency_seconds=120, slippage_bps=100)
         sim = simulate_trade(FakeTrade(), dense_series(), cfg, FakeSnapshot(80))
+        _run_portfolio([sim], cfg)
         assert sim.execution_drag_pct < 0
 
     def test_fees_are_charged_on_both_sides(self):
         cfg = BacktestConfig(copy_mode=MODE_NAIVE, fee_bps=100, slippage_bps=0)
         sim = simulate_trade(FakeTrade(), dense_series(), cfg, FakeSnapshot(80))
-        assert sim.replica_fees_sol > 0
+        p = _run_portfolio([sim], cfg)
+        assert p.fees_sol > 0
+        assert sim.replica_fees_sol == pytest.approx(p.fees_sol, rel=1e-9)
+
+    def test_simulate_trade_alone_produces_no_pnl(self):
+        """Guards the ownership boundary: price discovery must not price."""
+        cfg = BacktestConfig(copy_mode=MODE_NAIVE, fee_bps=100, slippage_bps=100)
+        sim = simulate_trade(FakeTrade(), dense_series(), cfg, FakeSnapshot(80))
+        assert sim.replica_entry_price is not None   # price discovery ran
+        assert sim.replica_exit_price is not None
+        assert sim.replica_pnl_sol is None           # economics did not
+        assert sim.replica_fees_sol is None
 
 
 class TestMissingData:

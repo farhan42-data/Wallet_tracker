@@ -358,12 +358,22 @@ async def get_backtest_comparison(
             "cohort_return_pct": (cohort.get(name) or {}).get("return_pct"),
             "cohort_win_rate": (cohort.get(name) or {}).get("win_rate"),
             "cohort_max_drawdown_pct": (cohort.get(name) or {}).get("max_drawdown_pct"),
+            # Ledger figures — the authoritative accounting (ISSUE-10).
+            "funded_positions": head.get("funded_positions"),
+            "rejected_entries": head.get("rejected_entries"),
+            "fees_sol": head.get("fees_sol"),
+            "max_drawdown_pct": head.get("max_drawdown_pct"),
+            "win_rate": head.get("win_rate"),
+            "profit_factor": head.get("profit_factor"),
             "is_theoretical_bound": name == "perfect",
         }
 
     return {
         "backtest_id": str(bid),
         "status": run.status,
+        # Accounting engine used, so results are never compared across
+        # methodologies (§40).
+        "engine": stored.get("engine"),
         "strategies": strategies,
         "common_cohort_size": stored.get("common_cohort_size"),
         "cohort_limitation": stored.get("cohort_limitation"),

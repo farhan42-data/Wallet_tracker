@@ -79,6 +79,11 @@ class BacktestConfig:
         """(slippage, fee) multipliers, scaled by scenario severity."""
         slip = self.slippage_bps / 10_000.0
         fee = self.fee_bps / 10_000.0
+        # PERFECT is a gross theoretical bound (§24): zero latency, zero
+        # slippage, zero fees. Now that the ledger charges fees, they must
+        # be zeroed here or the "upper bound" would carry costs.
+        if self.copy_mode == MODE_PERFECT:
+            return (0.0, 0.0)
         if self.copy_mode == MODE_CONSERVATIVE:
             slip, fee = slip * 2.0, fee * 1.5
         elif self.copy_mode == MODE_ADVERSARIAL:
@@ -125,9 +130,25 @@ class SimulatedTrade:
     exit_quality: DataQuality = DataQuality.MISSING
     liquidity_proxy_sol: Optional[float] = None
     source_wallet_address: Optional[str] = None
+    # Exit timestamp provenance — actual source exit vs reconstructed.
+    source_exit_time: Optional[datetime] = None
+    exit_timestamp_source: Optional[str] = None
     # Portfolio outcome — how much capital was actually available (ISSUE-08).
     portfolio_allocated_sol: Optional[float] = None
     portfolio_reason: Optional[str] = None
+
+    @property
+    def is_settleable(self) -> bool:
+        """Both fill prices known, so the ledger can open AND close it.
+
+        Settleability must not depend on replica_pnl_sol: that is now
+        produced by the ledger, not by price discovery.
+        """
+        return (
+            self.decision == "COPY"
+            and self.replica_entry_price is not None
+            and self.replica_exit_price is not None
+        )
     # As-of intelligence captured at decision time (§17, §53).
     wallet_score_at_entry: Optional[float] = None
     wallet_trend_at_entry: Optional[str] = None
@@ -302,27 +323,27 @@ def simulate_trade(
     if decision != "COPY":
         return sim
 
-    slip, fee = cfg.multipliers()
+    slip, _fee = cfg.multipliers()
 
-    # We buy: slippage pushes our fill up.
-    fill_entry = raw_entry * (1 + slip)
-    sim.replica_entry_price = fill_entry
+    # ── PRICE DISCOVERY ONLY ────────────────────────────────────────
+    # Slippage belongs here because it *is* the fill price: we cross the
+    # spread. Sizing, fees and P&L are NOT computed here — the portfolio
+    # ledger owns those, so there is exactly one authoritative calculation
+    # of execution economics (ISSUE-10 fee ownership).
+    sim.replica_entry_price = raw_entry * (1 + slip)
 
-    position_sol = cfg.initial_capital_sol * (cfg.position_pct / 100.0)
-    entry_fee = position_sol * fee
-    qty = (position_sol - entry_fee) / fill_entry
-
-    sim.replica_position_sol = position_sol
-    sim.replica_qty = qty
-    sim.replica_slippage_sol = position_sol * slip
-
-    # Our exit mirrors the source's exit timing, plus the same latency.
     if trade.exit_time is None or trade.exit_price_sol is None:
         sim.decision_reasons.append(
             "Source position still open — no exit simulated."
         )
         sim.exit_quality = DataQuality.MISSING
         return sim
+
+    # Use the SOURCE'S ACTUAL EXIT TIMESTAMP. Reconstructing it from a hold
+    # duration loses precision and drifts when the duration was itself
+    # derived; fall back only when the timestamp is genuinely absent.
+    sim.source_exit_time = trade.exit_time
+    sim.exit_timestamp_source = "ACTUAL_SOURCE_EXIT_TIME"
 
     exit_lookup = series.price_at(trade.exit_time + timedelta(seconds=latency))
     sim.exit_quality = exit_lookup.quality
@@ -333,29 +354,24 @@ def simulate_trade(
         return sim
 
     # We sell: slippage pushes our fill down.
-    fill_exit = exit_lookup.price_sol * (1 - slip)
-    sim.replica_exit_price = fill_exit
+    sim.replica_exit_price = exit_lookup.price_sol * (1 - slip)
 
-    gross_out = qty * fill_exit
-    exit_fee = gross_out * fee
-    net_out = gross_out - exit_fee
-
-    sim.replica_fees_sol = entry_fee + exit_fee
-    sim.replica_pnl_sol = net_out - position_sol
-    sim.replica_return_pct = (sim.replica_pnl_sol / position_sol) * 100.0
-
-    if trade.return_pct is not None:
-        sim.execution_drag_pct = sim.replica_return_pct - trade.return_pct
-
+    # P&L is deliberately left None here. It is back-filled from the ledger
+    # after the portfolio run, so every consumer sees the same number.
     return sim
 
 
 def _run_portfolio(sims, cfg: BacktestConfig) -> PortfolioSimulator:
-    """Replay settled trades through a finite-capital ledger (ISSUE-08).
+    """Replay settleable trades through a finite-capital ledger (ISSUE-08/10).
 
-    Entries are opened chronologically and closed at their own exit time,
-    so positions genuinely overlap and later trades are sized from the
-    capital that actually remains.
+    This is the ONE authoritative calculation of execution economics after
+    the fill price. `simulate_trade` supplies slippage-adjusted fill prices;
+    everything downstream — position size, fees, quantity, P&L — is computed
+    here exactly once, then written back onto each sim so every consumer
+    (cohort analysis, skip value, metrics) reads the same numbers.
+
+    Entries and exits are interleaved chronologically so positions genuinely
+    overlap and later entries are sized from the capital that remains.
     """
     portfolio = PortfolioSimulator(
         cfg.initial_capital_sol,
@@ -366,15 +382,33 @@ def _run_portfolio(sims, cfg: BacktestConfig) -> PortfolioSimulator:
         ),
     )
 
-    # Interleave entries and exits in true chronological order.
+    _slip, fee = cfg.multipliers()
+    fee_bps = int(round(fee * 10_000))
+    latency = cfg.effective_latency()
+
     events = []
     for i, s in enumerate(sims):
-        if s.replica_pnl_sol is None or s.replica_entry_price is None:
+        if not s.is_settleable:
             continue
+
         entry_at = s.detected_at or s.source_entry_time
+
+        # Prefer the source's ACTUAL exit timestamp. Only reconstruct from
+        # hold duration when it is genuinely unavailable, and record that.
+        if s.source_exit_time is not None:
+            exit_at = s.source_exit_time + timedelta(seconds=latency)
+            s.exit_timestamp_source = "ACTUAL_SOURCE_EXIT_TIME"
+        else:
+            exit_at = entry_at + timedelta(seconds=s.source_hold_seconds or 0)
+            s.exit_timestamp_source = "RECONSTRUCTED_FROM_HOLD_DURATION"
+
+        # An exit cannot precede its own entry.
+        if exit_at < entry_at:
+            exit_at = entry_at
+
         events.append((entry_at, 0, i, "OPEN", s))
-        exit_at = entry_at + timedelta(seconds=s.source_hold_seconds or 0)
         events.append((exit_at, 1, i, "CLOSE", s))
+
     events.sort(key=lambda e: (e[0], e[1]))
 
     opened: Dict[int, str] = {}
@@ -386,21 +420,39 @@ def _run_portfolio(sims, cfg: BacktestConfig) -> PortfolioSimulator:
                 entry_price_sol=s.replica_entry_price,
                 notional_sol=requested,
                 timestamp=when,
+                fee_bps=fee_bps,
                 source_wallet_address=s.source_wallet_address,
             )
+            s.portfolio_reason = r.reason
+            s.portfolio_allocated_sol = r.allocated_sol if r.accepted else 0.0
             if r.accepted and r.position:
                 opened[idx] = r.position.position_id
-                s.portfolio_allocated_sol = r.allocated_sol
-                s.portfolio_reason = r.reason
+                s.replica_position_sol = r.allocated_sol
+                s.replica_qty = r.position.quantity
             else:
-                s.portfolio_allocated_sol = 0.0
-                s.portfolio_reason = r.reason
+                # Not funded — it never happened. No synthetic P&L.
+                s.replica_pnl_sol = None
+                s.replica_return_pct = None
         else:
             pid = opened.pop(idx, None)
-            if pid and s.replica_exit_price:
-                portfolio.close_position(
-                    pid, exit_price_sol=s.replica_exit_price, timestamp=when
-                )
+            if pid is None:
+                continue
+            closed = portfolio.close_position(
+                pid, exit_price_sol=s.replica_exit_price,
+                timestamp=when, fee_bps=fee_bps,
+            )
+            if closed is None:
+                continue
+
+            # Back-fill the ledger's authoritative economics onto the sim.
+            s.replica_pnl_sol = closed.realized_pnl_sol
+            s.replica_return_pct = closed.return_pct
+            s.replica_fees_sol = (closed.entry_fees_sol or 0.0) + (closed.exit_fees_sol or 0.0)
+            s.replica_slippage_sol = (
+                closed.capital_allocated_sol * _slip if closed.capital_allocated_sol else None
+            )
+            if s.source_return_pct is not None and s.replica_return_pct is not None:
+                s.execution_drag_pct = s.replica_return_pct - s.source_return_pct
 
     return portfolio
 
@@ -469,7 +521,9 @@ async def run_backtest(
     # ── Aggregate ────────────────────────────────────────────────────
     copied = [s for s in sims if s.decision == "COPY"]
     skipped = [s for s in sims if s.decision != "COPY"]
-    settled = [s for s in copied if s.replica_pnl_sol is not None]
+    # Settleable = both fills known. Whether it was FUNDED is the ledger's
+    # decision and is reflected in replica_pnl_sol after the run.
+    settled = [s for s in copied if s.is_settleable]
 
     # ISSUE-08/10: run the settled trades through a real portfolio ledger
     # instead of summing independent P&Ls. Capital is finite, positions
@@ -672,23 +726,35 @@ async def run_scenario_comparison(
 
     for mode in ALL_MODES:
         cfg = BacktestConfig(**{**base_cfg.__dict__, "copy_mode": mode})
-        sims: List[SimulatedTrade] = []
-        equity = cfg.initial_capital_sol
-
-        for t in trades:
-            sim = simulate_trade(
+        sims: List[SimulatedTrade] = [
+            simulate_trade(
                 t, series_map.get(t.token_address), cfg, snapshots.get(t.id)
             )
-            sims.append(sim)
-            if sim.replica_pnl_sol is not None:
-                equity += sim.replica_pnl_sol
+            for t in trades
+        ]
+
+        # ISSUE-10: every scenario runs through the SAME finite-capital
+        # ledger. Scenarios may differ only in decision, latency, executable
+        # price, slippage, fees and filtering — never in accounting.
+        # Previously this summed replica P&Ls, which assumed unlimited
+        # capital and made the comparison incomparable to run_backtest().
+        portfolio = _run_portfolio(sims, cfg)
+        pm = portfolio.metrics()
 
         runs[mode] = sims
         headline[mode] = {
-            "final_capital_sol": round(equity, 6),
-            "total_return_pct": round(
-                (equity - cfg.initial_capital_sol) / cfg.initial_capital_sol * 100.0, 3
-            ),
+            "final_capital_sol": round(portfolio.equity_sol, 6),
+            "total_return_pct": round(pm["total_return_pct"], 3),
+            "realized_pnl_sol": pm["realized_pnl_sol"],
+            "funded_positions": pm["closed_positions"],
+            "open_positions": pm["open_positions"],
+            "rejected_entries": pm["rejected_entries"],
+            "fees_sol": pm["fees_sol"],
+            "max_drawdown_pct": pm["max_drawdown_pct"],
+            "win_rate": pm["win_rate"],
+            "profit_factor": pm["profit_factor"],
+            "peak_equity_sol": pm["peak_equity_sol"],
+            "engine": "NEW_ENGINE_PORTFOLIO_SIMULATOR",
         }
 
     comparison = compare_strategies(runs, base_cfg.initial_capital_sol)
@@ -696,6 +762,9 @@ async def run_scenario_comparison(
     comparison["headline_warning"] = (
         "Headline returns are NOT comparable across strategies — each acted "
         "on a different number of trades. Use cohort_results for a "
-        "like-for-like comparison (§15)."
+        "like-for-like comparison (§15). All scenarios share identical "
+        "portfolio accounting via PortfolioSimulator; they differ only in "
+        "decision, latency, executable price, slippage and fees."
     )
+    comparison["engine"] = "NEW_ENGINE_PORTFOLIO_SIMULATOR"
     return comparison
