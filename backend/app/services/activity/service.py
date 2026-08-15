@@ -18,6 +18,39 @@ from app.models.position import TradeIntent, PaperOrder, PaperPosition
 from app.models.transaction import WalletTransaction
 
 
+def _semantics_for(signal, decision, order, position) -> dict:
+    """Explicit spot semantics for one event (gate §2, §13).
+
+    A source SELL is a MIRROR EXIT of inventory we already hold — never an
+    independent short signal. The API states this rather than leaving the
+    reader to infer it from a bare "SELL / PAPER_FILLED" row.
+    """
+    if signal.side == "BUY":
+        return {
+            "source_event": "SOURCE_BUY",
+            "action": "COPY_ENTRY" if order else "NO_ACTION",
+            "action_label": "PAPER BUY" if order else "NO ACTION",
+            "exit_reason": None,
+            "position_closed": None,
+            "is_short": False,
+        }
+
+    # SELL
+    closed = bool(position and not position.is_open)
+    return {
+        "source_event": "SOURCE_SELL",
+        "action": "MIRROR_EXIT" if order else "NO_ACTION",
+        "action_label": "MIRROR EXIT" if order else "NO POSITION HELD",
+        "exit_reason": (position.exit_reason or "SOURCE_SOLD") if closed else (
+            "SOURCE_SOLD" if order else None
+        ),
+        "position_closed": closed if order else False,
+        # Spot-only: a sell never opens a short. Stated explicitly so the
+        # UI cannot imply otherwise.
+        "is_short": False,
+    }
+
+
 def _status_for(
     signal: Signal,
     decision: Optional[Decision],
@@ -25,8 +58,15 @@ def _status_for(
 ) -> str:
     """The furthest stage this event actually reached.
 
-    Explicit states rather than an inferred success (Rule 4).
+    Explicit states rather than an inferred success (Rule 4). SELL events
+    get exit-specific statuses so they are never mistaken for entries.
     """
+    if signal.side == "SELL":
+        if order is not None:
+            return "MIRROR_EXIT_FILLED"
+        # We held nothing, so nothing happened — and no short was opened.
+        return "NO_POSITION_HELD"
+
     if order is not None:
         return "PAPER_FILLED"
     if decision is None:
@@ -228,6 +268,7 @@ async def fetch_activity(
             "detection_latency_ms": s.detection_latency_ms,
             "decision_latency_ms": d.decision_latency_ms if d else None,
 
+            **_semantics_for(s, d, order, pos),
             "status": _status_for(s, d, order),
         })
 

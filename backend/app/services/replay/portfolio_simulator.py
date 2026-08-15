@@ -196,6 +196,22 @@ class PortfolioSimulator:
     def closed_positions(self) -> List[SimPosition]:
         return list(self._closed)
 
+    def assert_no_shorts(self) -> None:
+        """Invariant check: every position must hold positive inventory."""
+        for p in self._open.values():
+            if p.quantity <= 0:
+                raise ValueError(
+                    f"Short position detected: {p.position_id} holds "
+                    f"{p.quantity} of {p.token_address}"
+                )
+
+    def token_quantity(self, token_address: str) -> float:
+        """Total inventory held in a token. Must never be negative."""
+        return sum(
+            p.quantity for p in self._open.values()
+            if p.token_address == token_address
+        )
+
     def token_exposure_sol(self, token_address: str) -> float:
         return sum(
             p.capital_allocated_sol
@@ -285,6 +301,20 @@ class PortfolioSimulator:
         fees = allocatable * (fee_bps / 10_000.0)
         quantity = (allocatable - fees) / entry_price_sol
 
+        # Spot invariant: never create non-positive inventory (no shorts).
+        if quantity <= 0:
+            self.rejections.append({
+                "timestamp": timestamp.isoformat(),
+                "token_address": token_address,
+                "requested_sol": notional_sol,
+                "available_sol": allocatable,
+                "reason": REASON_BELOW_MINIMUM,
+            })
+            return OpenResult(
+                accepted=False, reason=REASON_BELOW_MINIMUM,
+                requested_sol=notional_sol, allocated_sol=0.0,
+            )
+
         pos = SimPosition(
             position_id=position_id or uuid.uuid4().hex,
             token_address=token_address,
@@ -320,6 +350,12 @@ class PortfolioSimulator:
         pos = self._open.get(position_id)
         if pos is None or exit_price_sol <= 0:
             return None
+        # Spot invariant: we can only sell inventory we actually hold.
+        if pos.quantity <= 0:
+            raise ValueError(
+                f"Position {position_id} holds {pos.quantity}; a spot system "
+                f"cannot sell what it does not own."
+            )
 
         gross = pos.quantity * exit_price_sol
         fees = gross * (fee_bps / 10_000.0)

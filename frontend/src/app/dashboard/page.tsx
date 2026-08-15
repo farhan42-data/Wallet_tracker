@@ -18,6 +18,8 @@ const REFRESH_MS = 2000; // §35
 
 const STATUS_STYLE: Record<string, string> = {
   PAPER_FILLED: "bg-[var(--accent-green)]/15 text-[var(--accent-green)]",
+  MIRROR_EXIT_FILLED: "bg-[var(--accent-blue)]/15 text-[var(--accent-blue)]",
+  NO_POSITION_HELD: "bg-[var(--text-muted)]/15 text-[var(--text-muted)]",
   RISK_REJECTED: "bg-[var(--accent-red)]/15 text-[var(--accent-red)]",
   SKIPPED: "bg-[var(--text-muted)]/15 text-[var(--text-muted)]",
   WATCHING: "bg-[var(--accent-yellow)]/15 text-[var(--accent-yellow)]",
@@ -192,9 +194,9 @@ export default function LiveActivityPage() {
                   <th className="px-3 py-2">Side</th>
                   <th className="px-3 py-2">Token</th>
                   <th className="px-3 py-2 text-right">Score</th>
-                  <th className="px-3 py-2">Decision</th>
-                  <th className="px-3 py-2">Risk</th>
-                  <th className="px-3 py-2">Paper</th>
+                  <th className="px-3 py-2">Decision / Action</th>
+                  <th className="px-3 py-2">Risk / Exit</th>
+                  <th className="px-3 py-2">Paper / P&L</th>
                   <th className="px-3 py-2 text-right">Latency</th>
                   <th className="px-3 py-2">Status</th>
                 </tr>
@@ -248,17 +250,43 @@ function ActivityRow({
         <td className="px-3 py-2 text-right mono">
           {fmt(e.copy_score, 0)}
         </td>
-        <td className="px-3 py-2 font-medium">{e.decision ?? "—"}</td>
+        <td className="px-3 py-2 font-medium">
+          {e.source_event === "SOURCE_SELL" ? (
+            <span className={cn(
+              "font-semibold",
+              e.action === "MIRROR_EXIT"
+                ? "text-[var(--accent-blue)]"
+                : "text-[var(--text-muted)]"
+            )}>
+              {e.action_label}
+            </span>
+          ) : (
+            e.decision ?? "—"
+          )}
+        </td>
         <td className={cn("px-3 py-2",
           e.risk_verdict === "APPROVE" ? "text-[var(--accent-green)]"
             : e.risk_verdict === "REJECT" ? "text-[var(--accent-red)]"
             : "text-[var(--text-muted)]")}>
-          {e.risk_verdict ?? "—"}
+          {e.source_event === "SOURCE_SELL"
+            ? (e.exit_reason ?? "—")
+            : (e.risk_verdict ?? "—")}
         </td>
         <td className="px-3 py-2 mono">
-          {e.paper_execution
-            ? `${fmt(e.paper_execution.notional_sol, 4)} SOL`
-            : "—"}
+          {e.source_event === "SOURCE_SELL" && e.position?.realized_pnl_sol != null ? (
+            <span className={
+              e.position.realized_pnl_sol >= 0
+                ? "text-[var(--accent-green)]"
+                : "text-[var(--accent-red)]"
+            }>
+              {e.position.realized_pnl_sol >= 0 ? "+" : ""}
+              {fmt(e.position.realized_pnl_sol, 5)} SOL
+            </span>
+          ) : e.paper_execution ? (
+            `${fmt(e.paper_execution.notional_sol, 4)} SOL`
+          ) : (
+            "—"
+          )}
         </td>
         <td className="px-3 py-2 text-right mono">
           {latency(e.detection_latency_ms)}
@@ -290,8 +318,14 @@ function ActivityRow({
 
               <div>
                 <p className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
-                  Decision
+                  {e.source_event === "SOURCE_SELL" ? "Mirror Exit" : "Decision"}
                 </p>
+                {e.source_event === "SOURCE_SELL" && (
+                  <p className="mb-1 text-[11px] text-[var(--accent-blue)]">
+                    Source sold — this closes inventory we already held.
+                    Spot only: no short position is ever opened.
+                  </p>
+                )}
                 <dl className="mt-1 space-y-0.5">
                   <Row k="wallet score" v={fmt(e.wallet_score, 1)} />
                   <Row k="copy score" v={fmt(e.copy_score, 1)} />

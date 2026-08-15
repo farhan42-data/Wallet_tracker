@@ -35,10 +35,45 @@ logger = get_logger(__name__)
 
 STRATEGY_VERSION = "paper_v1"
 
+# ── SPOT-ONLY SEMANTICS ─────────────────────────────────────────────
+#
+# This is a spot wallet-copying system. It can only ever hold a long
+# position it has paid for. A source SELL is an EXIT SIGNAL for inventory
+# we already hold — never an independent signal to open a short.
+#
+#     SOURCE_BUY  → COPY_ENTRY        → open a spot position
+#     SOURCE_SELL → MIRROR_EXIT       → close position(s) we hold
+#     SOURCE_SELL with no inventory   → NO_POSITION, nothing happens
+#
+# MULTI-POSITION RULE (documented, deterministic, shared by live and
+# backtest): a source SELL closes **every** open mirrored position in that
+# token for that user — rule (A), close-all. Chosen because we mirror the
+# source's *intent to be out of the token*, and we do not observe reliable
+# partial-exit ratios on-chain. Rule (B), inventory-matched partial exit,
+# would require trustworthy source position sizing we do not have.
+
+# Source event types — what the tracked wallet did.
+SOURCE_BUY = "SOURCE_BUY"
+SOURCE_SELL = "SOURCE_SELL"
+
+# Our actions — what we did in response.
+ACTION_COPY_ENTRY = "COPY_ENTRY"
+ACTION_MIRROR_EXIT = "MIRROR_EXIT"
+ACTION_NONE = "NO_ACTION"
+
 # Exit policies (§34, §28)
 EXIT_MIRROR_SOURCE = "MIRROR_SOURCE"
+EXIT_REASON_SOURCE_SOLD = "SOURCE_SOLD"
 EXIT_RISK = "RISK_EXIT"
 EXIT_MANUAL = "MANUAL"
+
+
+class ShortPositionError(RuntimeError):
+    """Raised if any code path would produce negative token inventory.
+
+    Fails loudly rather than silently creating a short, which this product
+    must never do.
+    """ 
 
 
 @dataclass
@@ -161,6 +196,13 @@ class PaperExecutor(BaseExecutor):
         fill_price = self.fill_model.buy_fill(observed_price_sol)
         fees = self.fill_model.fee_sol(notional_sol)
         quantity = (notional_sol - fees) / fill_price
+
+        # Spot invariant: an entry must acquire a positive quantity.
+        if quantity <= 0:
+            raise ShortPositionError(
+                f"Entry would create non-positive inventory ({quantity}). "
+                f"Spot positions must always be long."
+            )
         slippage_sol = notional_sol * (self.fill_model.slippage_bps / 10_000.0)
 
         now = datetime.now(timezone.utc)
@@ -267,8 +309,19 @@ class PaperExecutor(BaseExecutor):
     ) -> ExecutionResult:
         """Close a simulated position and realise P&L (§34, §65)."""
         if not position.is_open:
+            # A duplicate or late SELL must not re-close a position, and
+            # must never flip it negative.
             return ExecutionResult(
-                accepted=False, reason="Position is already closed."
+                accepted=False,
+                reason=(
+                    "Position is already closed — a repeated source SELL "
+                    "cannot close it twice or open a short."
+                ),
+            )
+        if position.quantity is None or position.quantity <= 0:
+            raise ShortPositionError(
+                f"Position {position.id} holds non-positive inventory "
+                f"({position.quantity}); refusing to sell."
             )
         if observed_price_sol is None or observed_price_sol <= 0:
             return ExecutionResult(

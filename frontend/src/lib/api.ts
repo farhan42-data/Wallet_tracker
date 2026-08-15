@@ -416,6 +416,13 @@ export interface ActivityEvent {
   } | null;
   detection_latency_ms: number | null;
   decision_latency_ms: number | null;
+  // Explicit spot semantics — a SELL is a mirror exit, never a short.
+  source_event: "SOURCE_BUY" | "SOURCE_SELL";
+  action: "COPY_ENTRY" | "MIRROR_EXIT" | "NO_ACTION";
+  action_label: string;
+  exit_reason: string | null;
+  position_closed: boolean | null;
+  is_short: boolean;
   status: string;
 }
 
