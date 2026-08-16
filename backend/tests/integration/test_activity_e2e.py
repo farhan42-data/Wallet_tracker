@@ -59,22 +59,28 @@ def make_buy(signature: str, block_time: datetime, price=0.001, sol=2.0):
 @pytest.fixture
 async def monitored_wallet():
     async with db_module.async_session_factory() as db:
-        w = (await db.execute(
+        # The unique key is (user_id, address), so a stale row belonging to
+        # this fixture's user must be matched on BOTH. Selecting by address
+        # alone missed it and the subsequent insert hit a duplicate.
+        stale = (await db.execute(
             select(TrackedWallet).where(TrackedWallet.address == ADDR)
-        )).scalar_one_or_none()
+        )).scalars().all()
+        w = next((x for x in stale if x.user_id == UID), None)
 
         await db.execute(delete(PaperOrder).where(PaperOrder.user_id == UID))
         await db.execute(delete(PaperPosition).where(PaperPosition.user_id == UID))
         await db.execute(delete(RiskEvent).where(RiskEvent.user_id == UID))
         await db.execute(delete(TradeIntent).where(TradeIntent.user_id == UID))
         await db.execute(delete(Decision).where(Decision.user_id == UID))
-        if w:
-            await db.execute(delete(Signal).where(Signal.wallet_id == w.id))
-            await db.execute(delete(WalletTrade).where(WalletTrade.wallet_id == w.id))
+        # Remove every row carrying this address, whichever user owns it —
+        # leftovers from an interrupted run are otherwise invisible here.
+        for x in stale:
+            await db.execute(delete(Signal).where(Signal.wallet_id == x.id))
+            await db.execute(delete(WalletTrade).where(WalletTrade.wallet_id == x.id))
             await db.execute(
-                delete(WalletTransaction).where(WalletTransaction.wallet_id == w.id)
+                delete(WalletTransaction).where(WalletTransaction.wallet_id == x.id)
             )
-            await db.delete(w)
+            await db.delete(x)
         await db.commit()
 
     async with db_module.async_session_factory() as db:
