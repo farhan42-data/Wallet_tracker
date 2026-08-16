@@ -67,6 +67,12 @@ class Fold:
     test_start: datetime
     test_end: datetime
 
+    # Embargo provenance, per fold — this fold's barrier was derived only
+    # from information available before its own test window.
+    embargo_seconds: float = 0.0
+    embargo_source: str = ""
+    embargo_training_cutoff: Optional[datetime] = None
+
     train_ids: List[str] = field(default_factory=list)
     test_ids: List[str] = field(default_factory=list)
     train_wallets: List[str] = field(default_factory=list)
@@ -94,6 +100,12 @@ class Fold:
             "embargo_duration_seconds": (
                 self.embargo_end - self.embargo_start
             ).total_seconds(),
+            "embargo_seconds": self.embargo_seconds,
+            "embargo_source": self.embargo_source,
+            "embargo_training_cutoff": (
+                self.embargo_training_cutoff.isoformat()
+                if self.embargo_training_cutoff else None
+            ),
             "test_start": self.test_start.isoformat(),
             "test_end": self.test_end.isoformat(),
             "train_trades": len(self.train_ids),
@@ -153,13 +165,21 @@ class SplitConfig:
 
 
 def derive_embargo_seconds(
-    observations: Sequence[Observation], cfg: SplitConfig
+    observations: Sequence[Observation],
+    cfg: SplitConfig,
+    as_of: Optional[datetime] = None,
 ) -> Tuple[float, str]:
     """Embargo length from the strategy's own information horizon (E3).
 
     Returns (seconds, rationale). Not an arbitrary constant: it is the
     median holding period times a configurable multiple, because that is
     how long a position's outcome remains entangled with its entry.
+
+    `as_of` makes the derivation POINT-IN-TIME. Only observations whose
+    outcome was already known at that instant contribute. Without it the
+    median would be computed over the whole dataset — including trades
+    that had not happened yet when the fold was evaluated — which would
+    let the future set the width of the barrier protecting the past.
     """
     if cfg.embargo_seconds_override is not None:
         return (
@@ -167,26 +187,34 @@ def derive_embargo_seconds(
             "Explicit override supplied in the configuration.",
         )
 
-    holds = [
-        (o.exit_time - o.entry_time).total_seconds()
-        for o in observations
+    usable = [
+        o for o in observations
         if o.exit_time and o.entry_time and o.exit_time >= o.entry_time
+        # A holding period is only observable once the position has closed.
+        and (as_of is None or o.exit_time <= as_of)
     ]
+    holds = [(o.exit_time - o.entry_time).total_seconds() for o in usable]
     if not holds:
         return (
             0.0,
-            "No completed holding periods observed; embargo is 0 and this "
-            "fold's isolation is therefore unverified.",
+            "No holding period had completed by "
+            + (as_of.isoformat() if as_of else "this point")
+            + "; embargo is 0 and this fold's isolation is therefore "
+            "unverified.",
         )
 
     holds.sort()
     median = holds[len(holds) // 2]
     seconds = median * cfg.embargo_hold_multiple
+    scope = (
+        f"the {len(holds)} holding period(s) closed on or before "
+        f"{as_of.isoformat()}" if as_of
+        else f"all {len(holds)} observed holding period(s)"
+    )
     return (
         seconds,
-        f"Median observed holding period {median:.0f}s × "
-        f"{cfg.embargo_hold_multiple} = {seconds:.0f}s. Derived from the "
-        f"data, not hardcoded.",
+        f"Median of {scope} is {median:.0f}s × {cfg.embargo_hold_multiple} "
+        f"= {seconds:.0f}s. Derived from the data, not hardcoded.",
     )
 
 
@@ -229,9 +257,14 @@ def build_walk_forward_folds(
             )
             return [], diagnostics
 
-    embargo_seconds, embargo_rationale = derive_embargo_seconds(obs, cfg)
-    diagnostics["embargo_seconds"] = embargo_seconds
-    diagnostics["embargo_rationale"] = embargo_rationale
+    # NOTE: the embargo is NOT derived here. Deriving it once over the whole
+    # dataset would let observations from after a fold's test window widen or
+    # narrow that fold's barrier. Each fold derives its own below, point-in-
+    # time. The dataset-wide value is recorded only for reference.
+    reference_embargo, reference_rationale = derive_embargo_seconds(obs, cfg)
+    diagnostics["reference_embargo_seconds"] = reference_embargo
+    diagnostics["reference_embargo_rationale"] = reference_rationale
+    diagnostics["embargo_derivation"] = "PER_FOLD_POINT_IN_TIME"
 
     # Absolute geometry when pinned; otherwise derived from the data, and
     # the caller is told that the folds are then data-dependent.
@@ -259,8 +292,19 @@ def build_walk_forward_folds(
 
     in_span = [o for o in obs if start <= o.entry_time <= end]
 
-    def _boundaries(i: int) -> Optional[Tuple[datetime, datetime, datetime]]:
-        """(train_end, test_start, test_end) for fold i, or None if unusable."""
+    def _fold_embargo(test_start: datetime) -> Tuple[float, str]:
+        """Embargo for a fold, using only what was known before its test.
+
+        The cutoff is the fold's own test_start: any position still open at
+        that instant has an unknown holding period, and any position opened
+        after it is simply the future.
+        """
+        return derive_embargo_seconds(obs, cfg, as_of=test_start)
+
+    def _boundaries(
+        i: int,
+    ) -> Optional[Tuple[datetime, datetime, datetime, float, str]]:
+        """(train_end, test_start, test_end, embargo_s, embargo_source)."""
         if spacing == "OBSERVATION":
             # Quantile boundaries over entry times: every fold gets a
             # comparable number of observations regardless of gaps.
@@ -275,21 +319,26 @@ def build_walk_forward_folds(
                 in_span[test_hi].entry_time if test_hi < n
                 else end
             )
-            tr_end = t_start - timedelta(seconds=embargo_seconds)
+            emb_s, emb_src = _fold_embargo(t_start)
+            tr_end = t_start - timedelta(seconds=emb_s)
             if tr_end <= start:
                 return None
-            return tr_end, t_start, t_end
+            return tr_end, t_start, t_end, emb_s, emb_src
 
         test_span = span * cfg.test_fraction
         test_end_offset = span - (cfg.n_folds - 1 - i) * test_span
         test_start_offset = test_end_offset - test_span
-        train_end_offset = test_start_offset - embargo_seconds
+        t_start = start + timedelta(seconds=test_start_offset)
+        emb_s, emb_src = _fold_embargo(t_start)
+        train_end_offset = test_start_offset - emb_s
         if train_end_offset <= 0:
             return None
         return (
             start + timedelta(seconds=train_end_offset),
-            start + timedelta(seconds=test_start_offset),
+            t_start,
             start + timedelta(seconds=test_end_offset),
+            emb_s,
+            emb_src,
         )
 
     folds: List[Fold] = []
@@ -298,7 +347,7 @@ def build_walk_forward_folds(
         bounds = _boundaries(i)
         if bounds is None:
             continue
-        train_end, test_start, test_end = bounds
+        train_end, test_start, test_end, embargo_seconds, embargo_source = bounds
 
         # Expanding-window walk forward: training grows, test rolls forward.
         train_start = start
@@ -310,6 +359,9 @@ def build_walk_forward_folds(
             train_start=train_start, train_end=train_end,
             embargo_start=embargo_start, embargo_end=embargo_end,
             test_start=test_start, test_end=test_end,
+            embargo_seconds=embargo_seconds,
+            embargo_source=embargo_source,
+            embargo_training_cutoff=test_start,
         )
 
         for o in obs:
@@ -368,12 +420,53 @@ def build_walk_forward_folds(
         folds.append(fold)
 
     diagnostics["folds_generated"] = len(folds)
+    # Per-fold embargo provenance — each derived only from its own past.
+    diagnostics["embargo_per_fold"] = [
+        {
+            "fold": f.index,
+            "embargo_seconds": f.embargo_seconds,
+            "embargo_source": f.embargo_source,
+            "embargo_training_cutoff": (
+                f.embargo_training_cutoff.isoformat()
+                if f.embargo_training_cutoff else None
+            ),
+        }
+        for f in folds
+    ]
+    # Kept for callers that want one headline number; it is the FIRST
+    # fold's value, not a dataset-wide statistic.
+    diagnostics["embargo_seconds"] = folds[0].embargo_seconds if folds else 0.0
+    diagnostics["embargo_rationale"] = folds[0].embargo_source if folds else ""
     diagnostics["usable_folds"] = sum(
         1 for f in folds
         if len(f.train_ids) >= cfg.min_train_observations
         and len(f.test_ids) >= cfg.min_test_observations
     )
     return folds, diagnostics
+
+
+_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def is_real_wallet_address(address: str) -> bool:
+    """True if `address` could be a Solana public key.
+
+    Test fixtures seeded into the database (`E2ETestWallet111...`) are not
+    real wallets, and their trades are not real evidence. A genuine Solana
+    address is base58 and decodes to exactly 32 bytes; the fixtures contain
+    characters outside the base58 alphabet, so they are rejected here
+    rather than silently counted as validation samples.
+    """
+    if not address:
+        return False
+    n = 0
+    for ch in address:
+        if ch not in _BASE58:
+            return False
+        n = n * 58 + _BASE58.index(ch)
+    leading = len(address) - len(address.lstrip("1"))
+    body = (n.bit_length() + 7) // 8
+    return leading + body == 32
 
 
 def split_wallets_for_holdout(

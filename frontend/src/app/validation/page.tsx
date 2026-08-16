@@ -19,6 +19,7 @@ import {
   getValidationTails,
   getValidationFolds,
   getValidationComparison,
+  getValidationHoldout,
   runWalkForward,
 } from "@/lib/api";
 
@@ -103,6 +104,10 @@ export default function ValidationPage() {
     latestId ? ["validation-comparison", latestId] : null,
     () => getValidationComparison(latestId as string)
   );
+  const { data: holdoutDoc } = useSWR(
+    latestId ? ["validation-holdout", latestId] : null,
+    () => getValidationHoldout(latestId as string).catch(() => null)
+  );
 
   async function onRun() {
     setRunning(true);
@@ -133,6 +138,7 @@ export default function ValidationPage() {
   const folds = foldDoc?.folds ?? [];
   const diag = exp?.diagnostics ?? {};
   const comparison = cmpDoc?.comparison ?? exp?.comparison;
+  const holdout = holdoutDoc?.wallet_holdout ?? exp?.wallet_holdout ?? null;
 
   return (
     <div className="space-y-6 p-8">
@@ -199,10 +205,18 @@ export default function ValidationPage() {
                 <dd className="font-mono">{diag.geometry ?? "—"}</dd>
               </div>
               <div className="flex justify-between gap-4">
-                <dt className="text-[var(--text-muted)]">Embargo</dt>
-                <dd className="font-mono">
-                  {diag.embargo_seconds != null
-                    ? `${diag.embargo_seconds}s`
+                <dt className="text-[var(--text-muted)]">Embargo derivation</dt>
+                <dd className="font-mono text-xs">
+                  {diag.embargo_derivation ?? "—"}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--text-muted)]">Pinned span</dt>
+                <dd className="font-mono text-xs">
+                  {diag.span_start
+                    ? `${String(diag.span_start).slice(0, 10)} → ${String(
+                        diag.span_end
+                      ).slice(0, 10)}`
                     : "—"}
                 </dd>
               </div>
@@ -217,10 +231,36 @@ export default function ValidationPage() {
                 <dd className="font-mono">{diag.total_observations ?? "—"}</dd>
               </div>
             </dl>
-            {diag.embargo_rationale && (
-              <p className="mt-3 border-t border-[var(--border-color)] pt-3 text-xs text-[var(--text-muted)]">
-                {diag.embargo_rationale}
-              </p>
+            {Array.isArray(diag.embargo_per_fold) && (
+              <div className="mt-3 border-t border-[var(--border-color)] pt-3">
+                <p className="mb-2 text-xs text-[var(--text-muted)]">
+                  Each fold&apos;s embargo is derived only from positions
+                  closed before its own test window — never from the whole
+                  dataset.
+                </p>
+                <table className="w-full text-left text-xs font-mono">
+                  <thead className="text-[var(--text-muted)]">
+                    <tr>
+                      <th className="pb-1">Fold</th>
+                      <th className="pb-1 text-right">Embargo</th>
+                      <th className="pb-1 text-right">Derived as of</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {diag.embargo_per_fold.map((e: any) => (
+                      <tr key={e.fold}>
+                        <td className="py-0.5">{e.fold}</td>
+                        <td className="py-0.5 text-right">
+                          {e.embargo_seconds}s
+                        </td>
+                        <td className="py-0.5 text-right">
+                          {String(e.embargo_training_cutoff ?? "—").slice(0, 10)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
             {diag.geometry_warning && (
               <p className="mt-2 text-xs text-amber-400/80">
@@ -313,6 +353,11 @@ export default function ValidationPage() {
               </table>
             </div>
             <p className="mt-3 text-xs text-[var(--text-muted)]">
+              &quot;Training&quot; here is an expanding historical information
+              set, not a fitted model — the scoring rules have no parameters
+              learned from the fold.
+            </p>
+            <p className="mt-2 text-xs text-[var(--text-muted)]">
               NO_TRADES means the filter declined every opportunity in that
               fold. That is abstention, not a 0% return, and it is excluded
               from the aggregate rather than counted as break-even.
@@ -323,6 +368,11 @@ export default function ValidationPage() {
             title="Tail capture"
             subtitle="Returns are fat-tailed: missing the top few trades decides the outcome."
           >
+            <p className="mb-3 rounded border border-amber-500/30 bg-amber-500/5 p-2 text-xs text-amber-300/90">
+              Directionally consistent with the tail-loss hypothesis, but the
+              out-of-sample pool is too small to establish replication. The
+              top-1% slice is a single opportunity.
+            </p>
             {tails?.status === "OK" || tails?.tail_capture?.status === "OK" ? (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
@@ -363,6 +413,93 @@ export default function ValidationPage() {
                   tails?.tail_capture?.reason ??
                   "No tail analysis available for this experiment."}
               </div>
+            )}
+          </Card>
+          <Card
+            title="Cross-wallet generalisation"
+            subtitle="Whole wallets withheld, then evaluated. Executed — or declared untestable."
+          >
+            {holdout ? (
+              <>
+                <div className="mb-3 flex items-center gap-2">
+                  <span
+                    className={`rounded px-2 py-0.5 text-xs font-mono ${
+                      holdout.status === "EXECUTED"
+                        ? "bg-emerald-500/15 text-emerald-300"
+                        : "bg-amber-500/15 text-amber-300"
+                    }`}
+                  >
+                    {holdout.status}
+                  </span>
+                  <span className="text-xs text-[var(--text-muted)]">
+                    {holdout.reason}
+                  </span>
+                </div>
+
+                {holdout.rotations?.length > 0 && (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="text-xs uppercase text-[var(--text-muted)]">
+                        <tr>
+                          <th className="pb-2">Held-out wallet</th>
+                          <th className="pb-2 text-right">Trades</th>
+                          <th className="pb-2 text-right">Naive</th>
+                          <th className="pb-2 text-right">Intelligent</th>
+                        </tr>
+                      </thead>
+                      <tbody className="font-mono">
+                        {holdout.rotations.map((r: any) => (
+                          <tr
+                            key={r.holdout_wallet}
+                            className="border-t border-[var(--border-color)]"
+                          >
+                            <td className="py-2 text-xs">
+                              {r.holdout_wallet.slice(0, 6)}…
+                              {r.holdout_wallet.slice(-4)}
+                            </td>
+                            <td className="py-2 text-right">{r.test_trades}</td>
+                            <td className="py-2 text-right">
+                              <Val
+                                value={
+                                  r.strategies?.naive_delayed?.oos_return_pct
+                                }
+                                suffix="%"
+                                missing={r.strategies?.naive_delayed?.status}
+                              />
+                            </td>
+                            <td className="py-2 text-right">
+                              <Val
+                                value={
+                                  r.strategies?.intelligent?.oos_return_pct
+                                }
+                                suffix="%"
+                                missing={r.strategies?.intelligent?.status}
+                              />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {holdout.excluded_synthetic_wallets?.length > 0 && (
+                  <p className="mt-3 text-xs text-[var(--text-muted)]">
+                    Excluded {holdout.excluded_synthetic_wallets.length} seeded
+                    test fixture(s) — those addresses are not valid Solana
+                    public keys and their trades are not evidence.
+                  </p>
+                )}
+                {holdout.scoring_note && (
+                  <p className="mt-2 text-xs text-[var(--text-muted)]">
+                    {holdout.scoring_note}
+                  </p>
+                )}
+              </>
+            ) : (
+              <p className="text-sm text-[var(--text-muted)]">
+                This experiment carries no cross-wallet holdout result.
+              </p>
             )}
           </Card>
         </div>

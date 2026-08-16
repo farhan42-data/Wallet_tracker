@@ -1,7 +1,12 @@
 """Scientific validation API (Phase E).
 
-Walk-forward validation with purging, embargo and wallet holdout. Results
-are persisted as reproducible experiments.
+Temporal out-of-sample evaluation: walk-forward folds with purging,
+embargo and wallet holdout, scored point-in-time against an expanding
+historical information set. Results are persisted as reproducible
+experiments with pinned fold geometry.
+
+No parameter is fitted here. The scoring system is rule-based, so a fold's
+"training" window is an information set, not a fitted model.
 
 No endpoint fabricates a statistic: an inadequate sample returns
 `INSUFFICIENT_SAMPLE` with the observation count and the reason.
@@ -10,6 +15,7 @@ No endpoint fabricates a statistic: an inadequate sample returns
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -37,6 +43,10 @@ class WalkForwardRequest(BaseModel):
     seed: int = 20260816
     min_train_observations: int = Field(20, ge=1)
     min_test_observations: int = Field(10, ge=1)
+    # Supply both to reproduce an existing experiment exactly. Omit them
+    # and the runner pins the span from the data once, then persists it.
+    span_start: Optional[datetime] = None
+    span_end: Optional[datetime] = None
 
 
 @router.post("/walk-forward")
@@ -112,8 +122,23 @@ async def get_validation(experiment_id: str, db: AsyncSession = Depends(get_db))
         "verdict": oos.get("verdict"),
         "comparison": oos.get("comparison"),
         "diagnostics": oos.get("diagnostics"),
+        "wallet_holdout": oos.get("wallet_holdout"),
         "conclusion": exp.conclusion,
     }
+
+
+@router.get("/{experiment_id}/holdout")
+async def get_holdout(experiment_id: str, db: AsyncSession = Depends(get_db)):
+    """Cross-wallet generalisation result, or why it is not testable."""
+    exp = await _load(db, experiment_id)
+    holdout = (exp.out_of_sample_result or {}).get("wallet_holdout")
+    if holdout is None:
+        raise HTTPException(
+            404,
+            "This experiment predates cross-wallet holdout execution and "
+            "carries no holdout result.",
+        )
+    return {"experiment_id": str(exp.id), "wallet_holdout": holdout}
 
 
 @router.get("/{experiment_id}/folds")
@@ -150,6 +175,12 @@ async def get_tails(experiment_id: str, db: AsyncSession = Depends(get_db)):
     return {
         "experiment_id": str(exp.id),
         "tail_capture": (exp.out_of_sample_result or {}).get("tail_capture"),
+        "interpretation_note": (
+            "Tail slices are computed over a small out-of-sample pool. A low "
+            "capture ratio here is directionally consistent with the "
+            "tail-loss hypothesis, but the sample is insufficient to "
+            "establish replication."
+        ),
     }
 
 

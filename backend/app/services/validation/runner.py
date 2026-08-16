@@ -33,6 +33,7 @@ from app.services.replay.backtest_engine import (
 from app.services.strategy.runtime import STRATEGY_VERSION
 from app.services.validation.splits import (
     Observation, SplitConfig, build_walk_forward_folds, split_wallets_for_holdout,
+    is_real_wallet_address,
 )
 from app.services.validation.statistics import (
     INSUFFICIENT, bootstrap_ci, ev_distribution, overall_verdict,
@@ -60,6 +61,11 @@ class ValidationConfig:
     seed: int = 20260816
     min_train_observations: int = 20
     min_test_observations: int = 10
+    # Pinned fold geometry. Supplied explicitly to reproduce an existing
+    # experiment; when absent the runner pins them from the data ONCE, at
+    # the moment of the run, and persists them so a rerun is identical.
+    span_start: Optional[datetime] = None
+    span_end: Optional[datetime] = None
 
     def as_dict(self) -> dict:
         return {
@@ -75,6 +81,8 @@ class ValidationConfig:
             "seed": self.seed,
             "min_train_observations": self.min_train_observations,
             "min_test_observations": self.min_test_observations,
+            "span_start": self.span_start.isoformat() if self.span_start else None,
+            "span_end": self.span_end.isoformat() if self.span_end else None,
             "validation_version": VALIDATION_VERSION,
             "strategy_version": STRATEGY_VERSION,
             "intelligence_version": INTELLIGENCE_VERSION,
@@ -208,6 +216,124 @@ async def _evaluate(
     }
 
 
+async def _run_wallet_holdout(
+    db: AsyncSession,
+    wallets: Sequence[Any],
+    history_by_wallet: Dict[uuid.UUID, List[WalletTrade]],
+    vc: ValidationConfig,
+) -> dict:
+    """Cross-wallet generalisation (E4) — executed, or declared untestable.
+
+    Each rotation withholds a wallet entirely, evaluates the strategy on
+    that wallet's trades, and derives every input from the held-out
+    wallet's OWN prior history, point-in-time. The held-out wallet never
+    contributes to anything shared across rotations.
+
+    Note on what this can and cannot show: the current scoring system is
+    RULE-BASED — no parameter is fitted from the training wallets. So this
+    measures whether a fixed rule transfers to wallets it has not been
+    inspected on. It is not a test of fitted-parameter generalisation,
+    because there are no fitted parameters yet. If thresholds are ever
+    optimised, they must be learned inside the training wallets only, and
+    this rotation becomes the test of that.
+    """
+    eligible = []
+    ineligible = []
+    synthetic = []
+    for w in wallets:
+        # Seeded test fixtures are not evidence. Excluded before counting.
+        if not is_real_wallet_address(w.address):
+            synthetic.append(w.address)
+            continue
+        settled = [
+            t for t in history_by_wallet.get(w.id, [])
+            if t.entry_time and t.exit_time
+        ]
+        if len(settled) >= vc.min_test_observations:
+            eligible.append(w)
+        else:
+            ineligible.append({
+                "wallet": w.address,
+                "settled_trades": len(settled),
+                "required": vc.min_test_observations,
+            })
+
+    # Cross-wallet validation needs at least one wallet to train the
+    # information set on AND a different one to be held out.
+    if len(eligible) < 2:
+        return {
+            "status": "NOT_TESTABLE",
+            "executed_rotations": 0,
+            "reason": (
+                f"Cross-wallet validation requires at least 2 wallets with "
+                f"{vc.min_test_observations}+ settled trades; "
+                f"{len(eligible)} qualify out of {len(wallets)} tracked. "
+                f"A holdout result cannot be produced from a single wallet "
+                f"and none is fabricated."
+            ),
+            "eligible_wallets": sorted(w.address for w in eligible),
+            "ineligible_wallets": ineligible,
+            "excluded_synthetic_wallets": sorted(synthetic),
+            "rotations": [],
+        }
+
+    addresses = sorted(w.address for w in eligible)
+    rotations = split_wallets_for_holdout(addresses)
+    by_address = {w.address: w for w in eligible}
+
+    executed = []
+    for train_w, hold_w in rotations:
+        held = hold_w[0]
+        wallet = by_address[held]
+        test_trades = [
+            t for t in history_by_wallet.get(wallet.id, [])
+            if t.entry_time and t.exit_time
+        ]
+        if not test_trades:
+            continue
+
+        # The cutoff is the held-out wallet's own first trade: nothing
+        # from its future informs the evaluation, and the training
+        # wallets contribute no fitted quantity.
+        cutoff = min(t.entry_time for t in test_trades)
+        strategies = {}
+        for mode in (MODE_NAIVE, MODE_INTELLIGENT):
+            res = await _evaluate(
+                db, test_trades, history_by_wallet, cutoff, mode, vc
+            )
+            strategies[mode] = {
+                k: v for k, v in res.items()
+                if k not in ("returns", "pnl_by_opportunity",
+                             "copied_opportunity_ids", "decisions")
+            }
+        executed.append({
+            "train_wallets": train_w,
+            "holdout_wallet": held,
+            "test_trades": len(test_trades),
+            "strategies": strategies,
+        })
+
+    return {
+        "status": "EXECUTED" if executed else "NOT_TESTABLE",
+        "executed_rotations": len(executed),
+        "reason": (
+            f"{len(executed)} rotation(s) executed over {len(addresses)} "
+            f"eligible wallets."
+            if executed else
+            "No rotation produced evaluable trades."
+        ),
+        "eligible_wallets": addresses,
+        "ineligible_wallets": ineligible,
+        "excluded_synthetic_wallets": sorted(synthetic),
+        "scoring_note": (
+            "Scoring is rule-based; no parameter is fitted from the "
+            "training wallets. This measures transfer of a fixed rule, "
+            "not fitted-parameter generalisation."
+        ),
+        "rotations": executed,
+    }
+
+
 async def run_walk_forward(
     db: AsyncSession,
     vc: ValidationConfig,
@@ -253,6 +379,20 @@ async def run_walk_forward(
         for t in all_trades if t.entry_time
     ]
 
+    # ── Pin the geometry (E1) ───────────────────────────────────────
+    # An experiment's fold boundaries are fixed at creation and persisted.
+    # Ingesting more history later must not silently redraw the folds of a
+    # run that has already been reported. Reruns pass the same span back in
+    # and get byte-identical folds.
+    if observations:
+        span_start = vc.span_start or min(o.entry_time for o in observations)
+        span_end = vc.span_end or max(
+            (o.exit_time or o.entry_time) for o in observations
+        )
+    else:
+        span_start, span_end = vc.span_start, vc.span_end
+    vc.span_start, vc.span_end = span_start, span_end
+
     split_cfg = SplitConfig(
         n_folds=vc.n_folds,
         test_fraction=vc.test_fraction,
@@ -260,6 +400,8 @@ async def run_walk_forward(
         holdout_wallets=vc.holdout_wallets,
         min_train_observations=vc.min_train_observations,
         min_test_observations=vc.min_test_observations,
+        span_start=span_start,
+        span_end=span_end,
     )
     folds, diagnostics = build_walk_forward_folds(observations, split_cfg)
 
@@ -316,12 +458,11 @@ async def run_walk_forward(
     comparison = probability_superior(intel_returns, naive_returns, seed=vc.seed)
     verdict = overall_verdict(fold_results, comparison)
 
-    # ── Wallet holdout rotation (E4) ────────────────────────────────
+    # ── Wallet holdout — executed, or honestly declared untestable (E4) ──
     addresses = sorted({w.address for w in wallets})
-    rotations = split_wallets_for_holdout(addresses)
-    holdout_plan = [
-        {"train_wallets": t, "holdout_wallets": h} for t, h in rotations[:5]
-    ]
+    holdout = await _run_wallet_holdout(
+        db, wallets, history_by_wallet, vc
+    )
 
     result = {
         "experiment_id": str(experiment_id),
@@ -339,7 +480,7 @@ async def run_walk_forward(
             "naive_delayed": bootstrap_ci(naive_returns, seed=vc.seed),
             "intelligent": bootstrap_ci(intel_returns, seed=vc.seed),
         },
-        "wallet_holdout_plan": holdout_plan,
+        "wallet_holdout": holdout,
         "accounting_engine": "PORTFOLIO_SIMULATOR",
         "note": (
             "Measurement only. No production scoring weight or filter "
@@ -379,6 +520,8 @@ async def run_walk_forward(
                 for f in fold_results
             ],
             "diagnostics": diagnostics,
+            "wallet_holdout": holdout,
+            "bootstrap": result["bootstrap"],
         },
         conclusion=verdict.get("reason"),
     ))

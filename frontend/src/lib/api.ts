@@ -606,3 +606,6 @@ export const runWalkForward = (body: Record<string, unknown>) =>
     method: "POST",
     body: JSON.stringify(body),
   });
+
+export const getValidationHoldout = (id: string) =>
+  fetchAPI<any>(`/api/validation/${id}/holdout`);

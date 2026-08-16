@@ -21,6 +21,7 @@ from app.services.validation.splits import (
     SplitConfig,
     build_walk_forward_folds,
     derive_embargo_seconds,
+    is_real_wallet_address,
     split_wallets_for_holdout,
 )
 from app.services.validation.statistics import (
@@ -172,6 +173,64 @@ class TestEmbargo:
             assert embargoed.isdisjoint(set(f.train_ids))
             assert embargoed.isdisjoint(set(f.test_ids))
 
+    def test_embargo_is_point_in_time_not_dataset_wide(self):
+        """A fold's embargo must not be set by trades that had not happened.
+
+        Appending future trades with radically different holding periods
+        must leave an already-completed fold's embargo, boundaries and
+        membership untouched.
+        """
+        pinned = SplitConfig(
+            n_folds=4,
+            span_start=T0,
+            span_end=T0 + timedelta(hours=125),
+            embargo_hold_multiple=1.0,
+        )
+        base = many(120, hold_h=1.0)
+        folds_a, _ = build_walk_forward_folds(base, pinned)
+
+        # Later trades held for 40 days rather than 1 hour. Under a
+        # dataset-wide median these would blow the embargo out and shift
+        # every earlier boundary.
+        wild = [
+            obs(900 + i, entry_h=5000 + i, hold_h=24 * 40) for i in range(60)
+        ]
+        folds_b, _ = build_walk_forward_folds(base + wild, pinned)
+
+        assert len(folds_a) == len(folds_b)
+        for a, b in zip(folds_a, folds_b):
+            assert a.embargo_seconds == b.embargo_seconds, (
+                f"fold {a.index} embargo changed because of future trades"
+            )
+            assert a.train_end == b.train_end
+            assert a.test_start == b.test_start
+            assert a.train_ids == b.train_ids
+            assert a.test_ids == b.test_ids
+            assert a.purged_count == b.purged_count
+
+    def test_each_fold_records_its_own_embargo_provenance(self):
+        folds, diag = build_walk_forward_folds(
+            many(120, hold_h=2.0), SplitConfig(n_folds=4)
+        )
+        assert diag["embargo_derivation"] == "PER_FOLD_POINT_IN_TIME"
+        assert len(diag["embargo_per_fold"]) == len(folds)
+        for f in folds:
+            assert f.embargo_training_cutoff == f.test_start
+            assert f.embargo_source
+            # The cutoff must never postdate the test window it protects.
+            assert f.embargo_training_cutoff <= f.test_start
+
+    def test_embargo_ignores_positions_still_open_at_the_cutoff(self):
+        """An unclosed position has no observable holding period."""
+        data = many(40, hold_h=1.0)
+        still_open = Observation(
+            trade_id="open-huge", wallet_address="A",
+            entry_time=T0 + timedelta(hours=2), exit_time=None,
+        )
+        a, _ = derive_embargo_seconds(data, SplitConfig())
+        b, _ = derive_embargo_seconds(data + [still_open], SplitConfig())
+        assert a == b
+
     def test_embargo_window_sits_between_train_and_test(self):
         folds, _ = build_walk_forward_folds(
             many(120, hold_h=2.0), SplitConfig(n_folds=4, embargo_hold_multiple=1.0)
@@ -182,6 +241,54 @@ class TestEmbargo:
 
 
 # ── 5 & 6 ───────────────────────────────────────────────────────────
+class TestWalletHoldoutHonesty:
+    def test_seeded_fixtures_are_not_counted_as_real_wallets(self):
+        """Fixture wallets must not inflate the validation sample."""
+        assert not is_real_wallet_address("E2ETestWallet1111111111111111111111111111")
+        assert not is_real_wallet_address("ActivityWallet11111111111111111111111111")
+        assert not is_real_wallet_address("")
+        assert is_real_wallet_address(
+            "Du737UPJbLGRHKd21HVsfbffUwq3rVH83BGesd9zanwn"
+        )
+        assert is_real_wallet_address(
+            "Hw6krLfpSCp82i3DXuTfdrZ6Yvf6AspxXBrVop655zAn"
+        )
+
+    def test_holdout_and_bootstrap_are_actually_persisted(self):
+        """A result the API cannot serve is not a result."""
+        import inspect
+        from app.services.validation import runner
+
+        src = inspect.getsource(runner.run_walk_forward)
+        persisted = src.split("out_of_sample_result={")[1]
+        for key in ("wallet_holdout", "bootstrap", "tail_capture",
+                    "diagnostics", "verdict", "comparison"):
+            assert f'"{key}"' in persisted, f"{key} is never persisted"
+
+    def test_holdout_excludes_synthetic_wallets(self):
+        import inspect
+        from app.services.validation import runner
+
+        src = inspect.getsource(runner._run_wallet_holdout)
+        assert "is_real_wallet_address" in src
+        assert "excluded_synthetic_wallets" in src
+
+    def test_single_wallet_yields_no_rotations(self):
+        """One wallet cannot be held out against itself."""
+        assert split_wallets_for_holdout(["OnlyWallet"]) == []
+
+    def test_holdout_result_is_declared_not_fabricated(self):
+        """With <2 eligible wallets the runner must say NOT_TESTABLE."""
+        import inspect
+        from app.services.validation import runner
+
+        src = inspect.getsource(runner._run_wallet_holdout)
+        assert "NOT_TESTABLE" in src
+        assert "len(eligible) < 2" in src
+        # It must actually evaluate rotations, not just enumerate them.
+        assert "_evaluate(" in src
+
+
 class TestWalletHoldout:
     def test_holdout_wallets_are_excluded_from_every_fold(self):
         data = many(60, wallet="A") + many(60, wallet="B")
@@ -370,6 +477,62 @@ class TestCompletedFoldsAreImmutable:
         src = inspect.getsource(runner._evaluate)
         assert "NO_TRADES" in src
         assert '"oos_return_pct": None' in src
+
+    def test_pinned_rerun_is_bit_for_bit_reproducible(self):
+        """Experiment A, then more data, then A again — identical.
+
+        This is the whole point of pinning: a reported result must not
+        quietly change because the database grew.
+        """
+        pinned = SplitConfig(
+            n_folds=4,
+            span_start=T0,
+            span_end=T0 + timedelta(hours=125),
+            embargo_hold_multiple=1.0,
+        )
+        base = many(120, hold_h=1.0)
+        folds_a, diag_a = build_walk_forward_folds(base, pinned)
+
+        # Ingest more history: later trades, and wildly different holds.
+        appended = (
+            [obs(700 + i, entry_h=6000 + i, hold_h=24 * 30) for i in range(80)]
+            + [obs(800 + i, entry_h=9000 + i, hold_h=0.05) for i in range(40)]
+        )
+        folds_b, diag_b = build_walk_forward_folds(base + appended, pinned)
+
+        assert diag_a["geometry"] == "ABSOLUTE_PINNED"
+        assert diag_b["geometry"] == "ABSOLUTE_PINNED"
+        assert diag_a["span_start"] == diag_b["span_start"]
+        assert diag_a["span_end"] == diag_b["span_end"]
+        assert len(folds_a) == len(folds_b)
+
+        for a, b in zip(folds_a, folds_b):
+            # fold boundaries identical
+            assert (a.train_start, a.train_end) == (b.train_start, b.train_end)
+            assert (a.test_start, a.test_end) == (b.test_start, b.test_end)
+            # embargo boundaries identical
+            assert (a.embargo_start, a.embargo_end) == (
+                b.embargo_start, b.embargo_end
+            )
+            assert a.embargo_seconds == b.embargo_seconds
+            # membership identical
+            assert a.train_ids == b.train_ids
+            assert a.test_ids == b.test_ids
+            # purge counts identical
+            assert a.purged_count == b.purged_count
+            assert a.embargoed_count == b.embargoed_count
+            # and the serialised record a report would quote
+            assert a.as_dict() == b.as_dict()
+
+    def test_runner_pins_span_into_its_persisted_config(self):
+        """The runner must not leave geometry DERIVED_FROM_DATA."""
+        import inspect
+        from app.services.validation import runner
+
+        src = inspect.getsource(runner.run_walk_forward)
+        assert "span_start=span_start" in src
+        assert "span_end=span_end" in src
+        assert "span_start" in runner.ValidationConfig().as_dict()
 
     def test_pinned_geometry_is_reported(self):
         _, diag = build_walk_forward_folds(
