@@ -20,6 +20,9 @@ from app.core.database import get_db
 from app.models.wallet import ResearchExperiment
 from app.services.research.cohort import freeze_cohort
 from app.services.research.config import RESEARCH_VERSION
+from app.services.research.dataset_identity import (
+    DATASET_IDENTITY_VERSION, check_validity, current_versions,
+)
 from app.services.wallets.eligibility import (
     MIN_SETTLED_TRADES, evaluate_population, summarise,
 )
@@ -100,6 +103,95 @@ async def _load(db: AsyncSession, experiment_id: str) -> ResearchExperiment:
     return exp
 
 
+async def _validity_for(db: AsyncSession, payload: dict) -> dict:
+    """Is this stored result still current evidence? (G2-B Gate F)"""
+    from app.services.research.cohort import freeze_cohort
+
+    stored = ((payload.get("cohort") or {}).get("identity")) or None
+    stored_key = None
+    if stored:
+        stored_key = {
+            k: stored.get(k) for k in (
+                "fingerprint", "identity_version", "reconstruction_version",
+                "price_series_version", "intelligence_version",
+                "strategy_version", "scoring_version", "risk_version",
+                "execution_model", "research_config",
+            )
+        }
+
+    if not stored_key:
+        # No identity at all: the result predates identity tracking. That
+        # is decidable without touching the database.
+        from app.services.research.dataset_identity import (
+            UNKNOWN_IDENTITY, ValidityReport,
+        )
+        return ValidityReport(
+            status=UNKNOWN_IDENTITY,
+            reasons=[{
+                "field": "dataset_identity",
+                "reason": (
+                    "This result carries no dataset identity. It predates "
+                    "identity tracking and cannot be shown to describe the "
+                    "current data."
+                ),
+            }],
+        ).as_dict()
+
+    # Fast path: versions are free to compare and any mismatch is already
+    # decisive. Rebuilding the dataset fingerprint means loading every
+    # observation, which is far too expensive for a UI read and pointless
+    # when a version has already changed.
+    if stored_key:
+        version_fields = (
+            "identity_version", "reconstruction_version",
+            "price_series_version", "intelligence_version",
+            "strategy_version", "scoring_version", "risk_version",
+        )
+        live = current_versions()
+        live["identity_version"] = DATASET_IDENTITY_VERSION
+        mismatched = [
+            f for f in version_fields if stored_key.get(f) != live.get(f)
+        ]
+        if mismatched:
+            from app.services.research.dataset_identity import (
+                _INVALIDATION_REASONS, STALE, ValidityReport,
+            )
+            return ValidityReport(
+                status=STALE,
+                reasons=[{
+                    "field": f,
+                    "was": stored_key.get(f),
+                    "now": live.get(f),
+                    "reason": _INVALIDATION_REASONS.get(f, "Value changed."),
+                } for f in mismatched],
+                stored=stored_key,
+                current=live,
+            ).as_dict()
+
+    cfg = payload.get("config") or {}
+    current = await freeze_cohort(
+        db,
+        execution_model={
+            "latency_seconds": cfg.get("latency_seconds"),
+            "slippage_bps": cfg.get("slippage_bps"),
+            "fee_bps": cfg.get("fee_bps"),
+            "initial_capital_sol": cfg.get("initial_capital_sol"),
+        },
+        research_config={
+            k: cfg.get(k) for k in (
+                "n_folds", "test_fraction", "embargo_hold_multiple",
+                "min_train_observations", "min_test_observations", "seed",
+            )
+        },
+    )
+    from app.services.research.dataset_identity import DatasetIdentity
+
+    report = check_validity(
+        stored_key, DatasetIdentity(**current.identity)
+    )
+    return report.as_dict()
+
+
 def _section(exp: ResearchExperiment, key: str):
     payload = exp.out_of_sample_result or {}
     if key not in payload:
@@ -156,6 +248,10 @@ async def get_research(experiment_id: str, db: AsyncSession = Depends(get_db)):
         ),
         "accounting_engine": payload.get("accounting_engine"),
         "conclusion": exp.conclusion,
+        # Gate F: a persisted result is only current evidence while its
+        # dataset and versions still match. Computed at read time so a
+        # result cannot go stale silently between runs.
+        "validity": await _validity_for(db, payload),
     }
 
 

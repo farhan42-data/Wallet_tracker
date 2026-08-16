@@ -23,6 +23,13 @@ logger = get_logger(__name__)
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
 
+# Bumped whenever reconstruction semantics change in a way that alters the
+# resulting trades. v2 introduced proportional cost-basis accounting for
+# partial exits and stopped treating TOKEN->TOKEN swaps as SOL entries;
+# both change realised P&L on the SAME raw transactions, so any research
+# built on v1 output is not comparable with v2 output (G2-B Gate F).
+RECONSTRUCTION_VERSION = "reconstruction_v2"
+
 
 @dataclass
 class ReconstructedTrade:

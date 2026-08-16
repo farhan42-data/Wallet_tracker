@@ -90,7 +90,12 @@ async def monitored_wallet():
 
         wallet = TrackedWallet(
             user_id=UID, address=ADDR, label="Activity E2E",
-            status=WalletStatus.MONITORING, is_active=True,
+            status=WalletStatus.MONITORING,
+            # Explicitly a fixture: the address is valid base58 so the
+            # pipeline accepts it, but its trades are seeded and must
+            # never enter the research cohort (G2-B Gate D).
+            wallet_type="FIXTURE",
+            is_active=True,
             history_ingested=True, total_transactions=40,
         )
         db.add(wallet)

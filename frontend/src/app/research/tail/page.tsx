@@ -168,6 +168,35 @@ export default function TailResearchPage() {
         </div>
       )}
 
+      {run?.validity && !run.validity.is_valid && (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-5">
+          <div className="text-xs uppercase tracking-wider text-red-300/70">
+            Research validity
+          </div>
+          <div className="mt-1 text-lg font-bold text-red-300">
+            {run.validity.status}
+          </div>
+          <p className="mt-2 text-sm text-red-200/90">
+            This result is not current evidence. It was produced under
+            assumptions that have since changed, so its numbers describe
+            data or code that no longer exists in that form.
+          </p>
+          <ul className="mt-2 space-y-1 text-xs text-red-200/80">
+            {(run.validity.reasons ?? []).slice(0, 6).map((r: any, i: number) => (
+              <li key={i}>
+                <span className="font-mono">{r.field}</span>: {r.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {run?.dataset_identity_fingerprint && (
+        <p className="text-xs text-[var(--text-muted)]">
+          Dataset fingerprint {run.dataset_identity_fingerprint}
+        </p>
+      )}
+
       {suff && (
         <div
           className={`rounded-lg border p-5 ${

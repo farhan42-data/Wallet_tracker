@@ -444,9 +444,18 @@ class TestSingleAccountingEngine:
         pkg = pathlib.Path(
             "app/services/research"
         )
+        # Modules that legitimately READ price fields without computing
+        # P&L from them. dataset_identity hashes observations for
+        # reproducibility; it performs no arithmetic on prices.
+        READ_ONLY = {"features.py", "dataset_identity.py"}
         for path in pkg.glob("*.py"):
             text = path.read_text()
-            assert "exit_price" not in text or path.name == "features.py", (
+            if path.name in READ_ONLY:
+                # Guard the real risk: arithmetic combining prices.
+                assert "exit_price_sol -" not in text
+                assert "* exit_price" not in text
+                continue
+            assert "exit_price" not in text, (
                 f"{path.name} appears to compute P&L from prices directly"
             )
 

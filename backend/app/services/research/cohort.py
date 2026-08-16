@@ -23,6 +23,9 @@ from typing import Optional, List, Dict, Sequence, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.wallet import TrackedWallet
+from app.services.research.dataset_identity import (
+    DatasetIdentity, build_identity,
+)
 from app.services.wallets.eligibility import (
     EligibilityDecision, MIN_SETTLED_TRADES, evaluate_population, summarise,
 )
@@ -40,7 +43,12 @@ class CohortManifest:
     included: List[dict] = field(default_factory=list)
     excluded: List[dict] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
+    #: Population-level hash (wallets + settled counts). Kept for
+    #: continuity, but it is NOT dataset identity — see `identity`.
     fingerprint: str = ""
+    #: Full dataset identity over the actual observations and the versions
+    #: that produced them (G2-B Gate E).
+    identity: Optional[dict] = None
 
     @property
     def addresses(self) -> List[str]:
@@ -96,12 +104,26 @@ def _entry(d: EligibilityDecision) -> dict:
     }
 
 
+async def _load_cohort_observations(db: AsyncSession, wallet_ids) -> list:
+    """The reconstructed trades a research run will actually consume."""
+    from sqlalchemy import select
+    from app.models.transaction import WalletTrade
+
+    if not wallet_ids:
+        return []
+    return list((await db.execute(
+        select(WalletTrade).where(WalletTrade.wallet_id.in_(list(wallet_ids)))
+    )).scalars().all())
+
+
 async def freeze_cohort(
     db: AsyncSession,
     *,
     addresses: Optional[Sequence[str]] = None,
     expected_user_id=None,
     min_settled_trades: int = MIN_SETTLED_TRADES,
+    execution_model: Optional[dict] = None,
+    research_config: Optional[dict] = None,
 ) -> CohortManifest:
     """Evaluate the registry once and freeze the result.
 
@@ -119,6 +141,28 @@ async def freeze_cohort(
     included = [_entry(d) for d in decisions if d.eligible]
     excluded = [_entry(d) for d in decisions if not d.eligible]
 
+    # ── Dataset identity over the ACTUAL observations (Gate E) ──────
+    import uuid as _uuid
+    from sqlalchemy import select as _select
+    from app.models.wallet import TrackedWallet as _TW
+
+    included_ids = [_uuid.UUID(e["wallet_id"]) for e in included]
+    wallet_rows = list((await db.execute(
+        _select(_TW).where(_TW.id.in_(included_ids))
+    )).scalars().all()) if included_ids else []
+    decisions_by_id = {
+        _uuid.UUID(d.wallet_id): d for d in decisions if d.eligible
+    }
+    observations = await _load_cohort_observations(db, included_ids)
+
+    identity = build_identity(
+        wallets=wallet_rows,
+        decisions_by_wallet_id=decisions_by_id,
+        trades=observations,
+        execution_model=execution_model or {},
+        research_config=research_config or {"min_settled_trades": min_settled_trades},
+    )
+
     return CohortManifest(
         cohort_version=COHORT_VERSION,
         frozen_at=datetime.now(timezone.utc).isoformat(),
@@ -127,6 +171,7 @@ async def freeze_cohort(
         excluded=excluded,
         summary=summarise(decisions),
         fingerprint=_fingerprint(included, min_settled_trades),
+        identity=identity.as_dict(),
     )
 
 
@@ -171,4 +216,5 @@ def manifest_from_dict(payload: dict) -> CohortManifest:
         excluded=payload.get("excluded", []),
         summary=payload.get("summary", {}),
         fingerprint=payload.get("fingerprint", ""),
+        identity=payload.get("identity"),
     )

@@ -361,7 +361,16 @@ async def _handle_source_buy(db, wallet, parsed, result, runtime) -> None:
     # measured, not invented. When no prints exist it stays None and the
     # risk engine will fail closed rather than guess (§21, §82).
     from app.services.intelligence.price_series import build_price_series
-    series_map = await build_price_series(db, [result.token_address])
+    # A fixture wallet's own prints are the only price evidence an E2E
+    # test has. Production wallets are REAL, so this is False for them and
+    # synthetic prints never price a real decision (G2-B Gate D).
+    from app.services.wallets.provenance import counts_as_evidence as _cae
+    _is_fixture = not _cae(
+        getattr(wallet, "address", ""), getattr(wallet, "wallet_type", None)
+    ) if wallet is not None else False
+    series_map = await build_price_series(
+        db, [result.token_address], include_non_evidence=_is_fixture
+    )
     series = series_map.get(result.token_address)
     liquidity = (
         series.liquidity_proxy_sol(detected_at) if series else None

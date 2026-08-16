@@ -173,7 +173,24 @@ async def run_research(db: AsyncSession, rc: ResearchConfig) -> dict:
     # The population is decided once by the authoritative eligibility
     # service and frozen, so a wallet added or re-ingested mid-experiment
     # cannot change the result.
-    cohort = await freeze_cohort(db, addresses=rc.wallet_addresses or None)
+    cohort = await freeze_cohort(
+        db,
+        addresses=rc.wallet_addresses or None,
+        execution_model={
+            "latency_seconds": rc.latency_seconds,
+            "slippage_bps": rc.slippage_bps,
+            "fee_bps": rc.fee_bps,
+            "initial_capital_sol": rc.initial_capital_sol,
+        },
+        research_config={
+            "n_folds": rc.n_folds,
+            "test_fraction": rc.test_fraction,
+            "embargo_hold_multiple": rc.embargo_hold_multiple,
+            "min_train_observations": rc.min_train_observations,
+            "min_test_observations": rc.min_test_observations,
+            "seed": rc.seed,
+        },
+    )
     real = await load_cohort_wallets(db, cohort)
     synthetic = sorted(
         e["wallet_address"] for e in cohort.excluded

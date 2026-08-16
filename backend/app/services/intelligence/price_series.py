@@ -44,6 +44,14 @@ class PriceLookup:
     note: Optional[str] = None
 
 
+# Bumped whenever the price model changes. v2 made the executable fill
+# strictly causal — first real print at or after execution time, with no
+# interpolation and no carry-forward — and made the liquidity proxy
+# backward-looking. A v1 experiment priced fills that v2 refuses, so the
+# two are not comparable (G2-B Gate F).
+PRICE_SERIES_VERSION = "price_series_v2"
+
+
 class TokenPriceSeries:
     """Time-ordered real price prints for one token."""
 
@@ -218,6 +226,7 @@ class TokenPriceSeries:
 async def build_price_series(
     db: AsyncSession,
     token_addresses: Optional[List[str]] = None,
+    include_non_evidence: bool = False,
 ) -> Dict[str, TokenPriceSeries]:
     """Build price series for tokens from stored swap prints.
 
@@ -228,6 +237,10 @@ async def build_price_series(
     the research COHORT is not enough: its transactions would otherwise
     still become market-price observations that every other subsystem
     reads. A synthetic print is not a market price.
+
+    `include_non_evidence` exists solely so an end-to-end test can drive
+    the pipeline with seeded data. It must never be set by research,
+    analytics or the live path — those require real prints.
     """
     from app.models.wallet import TrackedWallet
     from app.services.wallets.provenance import counts_as_evidence
@@ -245,7 +258,7 @@ async def build_price_series(
         WalletTransaction.success == True,
         WalletTransaction.value_sol.isnot(None),
     )
-    if evidence_wallet_ids:
+    if evidence_wallet_ids and not include_non_evidence:
         query = query.where(
             WalletTransaction.wallet_id.in_(list(evidence_wallet_ids))
         )

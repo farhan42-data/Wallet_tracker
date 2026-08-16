@@ -354,7 +354,24 @@ async def run_walk_forward(
     # is now decided once, by the authoritative eligibility service, and
     # frozen for the life of the experiment.
     cohort = await freeze_cohort(
-        db, addresses=vc.wallet_addresses or None,
+        db,
+        addresses=vc.wallet_addresses or None,
+        # Execution assumptions are part of dataset identity: change the
+        # latency or slippage and every outcome differs (Gate F).
+        execution_model={
+            "latency_seconds": vc.latency_seconds,
+            "slippage_bps": vc.slippage_bps,
+            "fee_bps": vc.fee_bps,
+            "initial_capital_sol": vc.initial_capital_sol,
+        },
+        research_config={
+            "n_folds": vc.n_folds,
+            "test_fraction": vc.test_fraction,
+            "embargo_hold_multiple": vc.embargo_hold_multiple,
+            "min_train_observations": vc.min_train_observations,
+            "min_test_observations": vc.min_test_observations,
+            "seed": vc.seed,
+        },
     )
     wallets = await load_cohort_wallets(db, cohort)
 
