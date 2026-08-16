@@ -58,6 +58,23 @@ class ReconstructedTrade:
     # Partial exits
     partial_exits: list = field(default_factory=list)
 
+    # ── Explicit cost-basis accounting (G2 §4) ──────────────────────
+    # Previously a partial exit reduced entry_amount but NOT
+    # entry_value_sol, so the full original cost was charged against the
+    # remaining portion and the partial proceeds never entered P&L. A
+    # profitable trade could be recorded as a loss.
+    #
+    # original_* preserve what was actually bought; remaining_* track what
+    # is still held at its share of the cost.
+    original_entry_amount: float = 0.0
+    original_entry_value_sol: float = 0.0
+    remaining_amount: float = 0.0
+    remaining_cost_basis_sol: float = 0.0
+    realized_proceeds_sol: float = 0.0
+    realized_cost_sol: float = 0.0
+    # Classification for reconciliation (G2 §5).
+    classification: str = "SOL_ROUND_TRIP"
+
 
 @dataclass
 class WalletSkillScore:
@@ -122,6 +139,9 @@ class WalletAnalyzer:
         # Track open positions per token
         open_positions: dict[str, ReconstructedTrade] = {}
         closed_trades: list[ReconstructedTrade] = []
+        # Swaps that cannot become a SOL round trip. Recorded rather than
+        # dropped so raw → classified → reconstructed reconciles (G2 §5).
+        non_copyable: list[dict] = []
 
         for swap in swaps:
             # Determine if this is a BUY or SELL for the non-SOL token
@@ -137,9 +157,23 @@ class WalletAnalyzer:
                 non_sol_token = swap.token_in_address
                 is_buy = False
             elif swap.token_in_address and swap.token_out_address:
-                # Token-to-token swap — treat token_out as the bought token
-                non_sol_token = swap.token_out_address
-                is_buy = True
+                # TOKEN → TOKEN. This is NOT a SOL entry. Treating it as
+                # one fabricated a cost basis in SOL that the wallet never
+                # spent. This product copies SOL round trips only, so the
+                # swap is recorded as non-copyable and skipped rather than
+                # invented into a trade.
+                non_copyable.append({
+                    "signature": swap.signature,
+                    "time": swap.block_time.isoformat() if swap.block_time else None,
+                    "token_in": swap.token_in_address,
+                    "token_out": swap.token_out_address,
+                    "classification": "TOKEN_TO_TOKEN",
+                    "reason": (
+                        "Neither leg is SOL, so no SOL cost basis exists. "
+                        "Multi-asset accounting is not implemented."
+                    ),
+                })
+                continue
             else:
                 continue
 
@@ -147,8 +181,15 @@ class WalletAnalyzer:
                 if non_sol_token in open_positions:
                     # Adding to existing position (scaling in)
                     pos = open_positions[non_sol_token]
-                    pos.entry_amount += swap.token_out_amount or 0
-                    pos.entry_value_sol += swap.value_sol or swap.token_in_amount or 0
+                    add_amount = swap.token_out_amount or 0
+                    add_value = swap.value_sol or swap.token_in_amount or 0
+                    pos.entry_amount += add_amount
+                    pos.entry_value_sol += add_value
+                    pos.original_entry_amount += add_amount
+                    pos.original_entry_value_sol += add_value
+                    # Scaling in adds to what is held and to its cost.
+                    pos.remaining_amount += add_amount
+                    pos.remaining_cost_basis_sol += add_value
                     if pos.entry_amount > 0 and pos.entry_value_sol > 0:
                         pos.entry_price_sol = pos.entry_value_sol / pos.entry_amount
                 else:
@@ -166,6 +207,10 @@ class WalletAnalyzer:
                         entry_amount=entry_amount,
                         entry_value_sol=entry_value,
                         side="BUY",
+                        original_entry_amount=entry_amount,
+                        original_entry_value_sol=entry_value,
+                        remaining_amount=entry_amount,
+                        remaining_cost_basis_sol=entry_value,
                     )
             else:
                 # Selling token
@@ -175,28 +220,46 @@ class WalletAnalyzer:
                     sell_value = swap.value_sol or swap.token_out_amount or 0
                     sell_price = sell_value / sell_amount if sell_amount > 0 else None
 
-                    # Calculate if this is a partial or full exit
-                    remaining = pos.entry_amount - sell_amount
+                    # ── Proportional cost-basis accounting (G2 §4) ──
+                    # Each sale relieves only its SHARE of the cost, and
+                    # its proceeds are realised immediately. Charging the
+                    # whole original cost against the first partial exit
+                    # turned profitable trades into losses.
+                    held = pos.remaining_amount or pos.entry_amount
+                    sold = min(sell_amount, held) if held > 0 else sell_amount
+                    fraction = (sold / held) if held > 0 else 1.0
+                    cost_relieved = pos.remaining_cost_basis_sol * fraction
 
-                    if remaining <= pos.entry_amount * 0.01:
-                        # Full exit (within 1% tolerance)
+                    pos.realized_proceeds_sol += sell_value
+                    pos.realized_cost_sol += cost_relieved
+                    pos.remaining_amount = max(held - sold, 0.0)
+                    pos.remaining_cost_basis_sol = max(
+                        pos.remaining_cost_basis_sol - cost_relieved, 0.0
+                    )
+
+                    # Full exit once the remaining quantity is negligible.
+                    if pos.remaining_amount <= (pos.original_entry_amount or 0) * 0.01:
                         pos.exit_signature = swap.signature
                         pos.exit_time = swap.block_time
                         pos.exit_price_sol = sell_price
-                        pos.exit_amount = sell_amount
+                        pos.exit_amount = sold
                         pos.exit_value_sol = sell_value
                         pos.is_open = False
 
-                        # Calculate P&L
-                        if pos.entry_value_sol and sell_value:
-                            pos.realized_pnl_sol = sell_value - pos.entry_value_sol
-                            pos.return_pct = (
-                                (sell_value / pos.entry_value_sol - 1) * 100
-                                if pos.entry_value_sol > 0
-                                else None
+                        # Total realised P&L over the WHOLE position:
+                        # every sale's proceeds minus the total cost.
+                        if pos.realized_cost_sol > 0:
+                            pos.realized_pnl_sol = (
+                                pos.realized_proceeds_sol - pos.realized_cost_sol
                             )
+                            pos.return_pct = (
+                                pos.realized_proceeds_sol / pos.realized_cost_sol - 1
+                            ) * 100
+                        else:
+                            # No cost basis observed — refuse to invent one.
+                            pos.realized_pnl_sol = None
+                            pos.return_pct = None
 
-                        # Hold duration
                         if pos.entry_time and pos.exit_time:
                             pos.hold_duration_seconds = int(
                                 (pos.exit_time - pos.entry_time).total_seconds()
@@ -205,20 +268,25 @@ class WalletAnalyzer:
                         closed_trades.append(pos)
                         del open_positions[non_sol_token]
                     else:
-                        # Partial exit
+                        # Partial exit — position stays open with a reduced
+                        # quantity AND a proportionally reduced cost basis.
                         pos.partial_exits.append({
                             "signature": swap.signature,
                             "time": swap.block_time.isoformat(),
-                            "amount": sell_amount,
+                            "amount": sold,
                             "value_sol": sell_value,
                             "price_sol": sell_price,
+                            "cost_relieved_sol": cost_relieved,
+                            "realized_pnl_sol": sell_value - cost_relieved,
                         })
-                        pos.entry_amount = remaining
+                        pos.entry_amount = pos.remaining_amount
 
-        # Still-open positions
+        # Still-open positions are returned too, flagged is_open, so a
+        # caller can distinguish "no exit yet" from "closed at zero".
         for pos in open_positions.values():
             closed_trades.append(pos)
 
+        self.last_non_copyable = non_copyable
         return closed_trades
 
     def calculate_metrics(self, trades: list[ReconstructedTrade]) -> dict:

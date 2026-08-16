@@ -62,17 +62,43 @@ class TestExactLookup:
 
 
 class TestEstimated:
-    def test_interpolates_across_gap(self):
+    """Interpolation and carry-forward are diagnostics, not fills (G2 §2).
+
+    These two tests previously asserted that the EXECUTABLE price could be
+    interpolated between a print before and a print after, or carried
+    forward from a stale print. Both use information that does not
+    represent a fill we could have obtained — interpolation additionally
+    uses a future print. They now assert the corrected split: the
+    executable path refuses, the diagnostic path still computes.
+    """
+
+    def test_executable_price_never_interpolates(self):
         s = TokenPriceSeries(TOKEN, [pt(0, 0.001), pt(600, 0.002)])
-        r = s.price_at(T0 + timedelta(seconds=300))
+        r = s.executable_price_at(T0 + timedelta(seconds=300))
+        # 300s ahead is beyond the 300s wait window boundary? No — it is
+        # exactly at it, so the real later print is used, never 0.0015.
+        assert r.price_sol != pytest.approx(0.0015, rel=1e-6)
+        assert r.price_sol in (None, 0.002)
+
+    def test_diagnostic_price_still_interpolates_but_is_labelled(self):
+        s = TokenPriceSeries(TOKEN, [pt(0, 0.001), pt(600, 0.002)])
+        r = s.diagnostic_price_at(T0 + timedelta(seconds=300))
         assert r.quality == DataQuality.ESTIMATED
         assert r.price_sol == pytest.approx(0.0015, rel=1e-6)
+        assert "Not executable" in r.note
 
-    def test_carries_forward_stale_print(self):
+    def test_executable_price_never_carries_a_stale_print_forward(self):
         s = TokenPriceSeries(TOKEN, [pt(0, 0.001)])
-        r = s.price_at(T0 + timedelta(seconds=600))
+        r = s.executable_price_at(T0 + timedelta(seconds=600))
+        assert r.price_sol is None
+        assert r.quality == DataQuality.MISSING
+
+    def test_diagnostic_price_carries_forward_but_is_labelled(self):
+        s = TokenPriceSeries(TOKEN, [pt(0, 0.001)])
+        r = s.diagnostic_price_at(T0 + timedelta(seconds=600))
         assert r.quality == DataQuality.ESTIMATED
         assert r.price_sol == 0.001
+        assert "Not executable" in r.note
 
     def test_refuses_beyond_max_window(self):
         """Too far from any real print — must be MISSING, never invented."""
@@ -100,9 +126,19 @@ class TestPricePath:
 
 
 class TestLiquidityProxy:
-    def test_sums_volume_in_window(self):
-        s = TokenPriceSeries(TOKEN, [pt(0, 1.0, 2.5), pt(60, 1.0, 1.5)])
+    def test_sums_volume_in_the_window_before_the_moment(self):
+        """Backward-looking only (G2 §3).
+
+        This previously summed a ±30 minute window, so volume from AFTER
+        the decision moment counted toward the decision. The print at +60s
+        is now correctly excluded.
+        """
+        s = TokenPriceSeries(TOKEN, [pt(-60, 1.0, 2.5), pt(0, 1.0, 1.5)])
         assert s.liquidity_proxy_sol(T0, window_minutes=30) == pytest.approx(4.0)
+
+    def test_future_volume_is_excluded(self):
+        s = TokenPriceSeries(TOKEN, [pt(0, 1.0, 2.5), pt(60, 1.0, 1.5)])
+        assert s.liquidity_proxy_sol(T0, window_minutes=30) == pytest.approx(2.5)
 
     def test_excludes_far_volume(self):
         s = TokenPriceSeries(TOKEN, [pt(0, 1.0, 2.5), pt(100_000, 1.0, 99.0)])

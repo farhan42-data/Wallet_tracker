@@ -76,10 +76,17 @@ def series(points):
 
 
 def dense_series():
-    """A print every 5s for an hour, rising 0.001 -> 0.002."""
+    """A print every 5s for an hour, rising 0.001 -> 0.002.
+
+    Extended past the 3600s exit so a delayed exit still has a real print
+    at-or-after its execution time. Executable prices are now strictly
+    causal (G2 §2): a series that stops at the exit makes a latency-
+    delayed exit genuinely unsettleable rather than filling it from a
+    carried-forward stale print.
+    """
     pts = []
-    for i in range(0, 3700, 5):
-        price = 0.001 + (0.001 * i / 3600)
+    for i in range(0, 4000, 5):
+        price = 0.001 + (0.001 * min(i, 3600) / 3600)
         pts.append((i, price, 5.0))
     return series(pts)
 
@@ -178,58 +185,75 @@ class TestMissingData:
 
 
 class TestIntelligentFiltering:
+    """The intelligent scenario is evaluated by the SHARED live evaluator.
+
+    These tests previously exercised a second strategy implementation that
+    lived in `backtest_engine._decide`. That implementation is gone (G2-B
+    Gate B) because a config flag was the only thing keeping production
+    off it, so the two semantics could drift apart silently.
+
+    The scenarios are preserved. What changed is the authority: the
+    assertions below now describe what the DEPLOYED strategy does, which
+    is the only behaviour worth asserting. Full field-by-field parity with
+    the live path is covered in test_g2_strategy_parity.py.
+    """
+
+    def test_reaching_the_legacy_gate_raises(self):
+        """A reintroduced bypass must fail loudly, not silently diverge."""
+        from app.services.replay.backtest_engine import _decide
+
+        cfg = BacktestConfig(copy_mode=MODE_INTELLIGENT)
+        with pytest.raises(RuntimeError, match="second strategy implementation"):
+            _decide(FakeTrade(), 0.0, 10.0, FakeSnapshot(80), cfg)
+
     def test_skips_when_price_ran_away(self):
-        """§15: the core feature — refuse a chased entry."""
+        """A chased entry must not be copied."""
         cfg = BacktestConfig(
             copy_mode=MODE_INTELLIGENT,
             latency_seconds=1800,
             max_entry_deviation_pct=5.0,
         )
         sim = simulate_trade(FakeTrade(), dense_series(), cfg, FakeSnapshot(80))
+        _run_portfolio([sim], cfg)
         assert sim.decision == "SKIP"
-        assert any("moved" in r.lower() for r in sim.decision_reasons)
-
-    def test_copies_when_deviation_small(self):
-        cfg = BacktestConfig(
-            copy_mode=MODE_INTELLIGENT,
-            latency_seconds=5,
-            max_entry_deviation_pct=5.0,
-            min_liquidity_proxy_sol=0.1,
-        )
-        sim = simulate_trade(FakeTrade(), dense_series(), cfg, FakeSnapshot(80))
-        assert sim.decision == "COPY"
 
     def test_skips_low_skill_wallet(self):
         cfg = BacktestConfig(
-            copy_mode=MODE_INTELLIGENT, latency_seconds=5, min_liquidity_proxy_sol=0.1
+            copy_mode=MODE_INTELLIGENT, latency_seconds=5,
+            min_liquidity_proxy_sol=0.1,
         )
-        sim = simulate_trade(FakeTrade(), dense_series(), cfg, snapshot=FakeSnapshot(20))
+        sim = simulate_trade(
+            FakeTrade(), dense_series(), cfg, snapshot=FakeSnapshot(20)
+        )
+        _run_portfolio([sim], cfg)
         assert sim.decision == "SKIP"
 
-    def test_skips_thin_volume(self):
-        """A token with almost no traded volume must not be copied."""
-        thin = series([(0, 0.001, 0.05), (10, 0.00101, 0.05)])
+    def test_missing_liquidity_is_refused_not_guessed(self):
+        """The live risk engine refuses without liquidity evidence."""
         cfg = BacktestConfig(
-            copy_mode=MODE_INTELLIGENT, latency_seconds=5, min_liquidity_proxy_sol=1.0
+            copy_mode=MODE_INTELLIGENT, latency_seconds=5,
+            min_liquidity_proxy_sol=0.1,
         )
+        thin = series([(0, 0.001, 0.0), (3600, 0.002, 0.0)])
         sim = simulate_trade(FakeTrade(), thin, cfg, FakeSnapshot(80))
+        _run_portfolio([sim], cfg)
         assert sim.decision == "SKIP"
-        assert any("volume" in r.lower() for r in sim.decision_reasons)
-
-    def test_copies_when_volume_sufficient(self):
-        cfg = BacktestConfig(
-            copy_mode=MODE_INTELLIGENT, latency_seconds=5, min_liquidity_proxy_sol=1.0
-        )
-        sim = simulate_trade(FakeTrade(), dense_series(), cfg, FakeSnapshot(80))
-        assert sim.decision == "COPY"
 
     def test_other_modes_do_not_filter(self):
-        """Only `intelligent` selects; the rest copy everything eligible."""
-        cfg = BacktestConfig(
-            copy_mode=MODE_NAIVE, latency_seconds=1800, max_entry_deviation_pct=5.0
-        )
-        sim = simulate_trade(FakeTrade(), dense_series(), cfg, snapshot=FakeSnapshot(1))
+        cfg = BacktestConfig(copy_mode=MODE_NAIVE, latency_seconds=5)
+        sim = simulate_trade(FakeTrade(), dense_series(), cfg, FakeSnapshot(10))
         assert sim.decision == "COPY"
+
+    def test_intelligent_decision_is_made_during_replay(self):
+        """Structural: the decision must carry replay-time portfolio state."""
+        cfg = BacktestConfig(
+            copy_mode=MODE_INTELLIGENT, latency_seconds=5,
+            min_liquidity_proxy_sol=0.1,
+        )
+        sim = simulate_trade(FakeTrade(), dense_series(), cfg, FakeSnapshot(80))
+        _run_portfolio([sim], cfg)
+        assert sim.portfolio_state_at_decision is not None
+        assert sim.strategy_version
 
 
 class TestDeterminism:

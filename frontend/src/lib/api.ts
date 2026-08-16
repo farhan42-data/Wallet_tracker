@@ -149,13 +149,20 @@ export interface PortfolioOverview {
 export const getPortfolioOverview = () =>
   fetchAPI<PortfolioOverview>("/api/portfolio/overview");
 
+export interface RiskOverview {
+  /** Null when exposure cannot be computed — never a fabricated zero. */
+  total_exposure_pct: number | null;
+  max_position_pct: number | null;
+  daily_loss_pct: number | null;
+  positions_at_risk: number | null;
+  exposure_available: boolean;
+  unavailable_reason: string | null;
+  risk_events_today: number;
+  limits: Record<string, number>;
+}
+
 export const getRiskOverview = () =>
-  fetchAPI<{
-    total_exposure_pct: number;
-    daily_loss_pct: number;
-    risk_events_today: number;
-    limits: Record<string, number>;
-  }>("/api/portfolio/risk");
+  fetchAPI<RiskOverview>("/api/portfolio/risk");
 
 // ── Wallets ─────────────────────────────────────────────────────────
 

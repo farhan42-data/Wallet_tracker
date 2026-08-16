@@ -128,9 +128,29 @@ export default function SettingsPage() {
             ))}
           </div>
         </div>
-        <div className="mt-6">
-          <button className="rounded-lg bg-[var(--accent-blue)] px-4 py-2 text-sm font-medium text-white hover:opacity-90">
-            Save Strategy
+        {/*
+          G2 §12: there is no persistence path behind these controls — no
+          API, no database write, no runtime reload. A button that only
+          mutates React state while looking like it saves is worse than no
+          button, so the save action is disabled and the controls are
+          labelled for what they are: a preview of server configuration.
+        */}
+        <div className="mt-6 rounded-lg border border-[var(--accent-yellow)]/40 bg-[var(--accent-yellow)]/5 px-4 py-3">
+          <p className="text-xs font-medium text-[var(--accent-yellow)]">
+            Read-only — these values come from server configuration
+          </p>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            Editing them here does not persist anywhere. Strategy parameters
+            are set in server configuration and are deliberately not
+            editable from the UI while the strategy is under research.
+            Changing them would invalidate the frozen research cohorts.
+          </p>
+          <button
+            disabled
+            title="No persistence path exists — see the note above."
+            className="mt-3 cursor-not-allowed rounded-lg bg-[var(--bg-tertiary)] px-4 py-2 text-sm font-medium text-[var(--text-muted)] opacity-60"
+          >
+            Save Strategy (disabled)
           </button>
         </div>
       </div>

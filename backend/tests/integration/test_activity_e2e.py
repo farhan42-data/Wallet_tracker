@@ -37,7 +37,12 @@ from app.services.activity.service import fetch_activity, fetch_summary
 
 TOKEN = "ActivityTok11111111111111111111111111111"
 UID = uuid.UUID("00000000-0000-0000-0000-0000000000ac")
-ADDR = "ActivityWallet11111111111111111111111111"
+# Deterministic, structurally VALID Solana address (base58, 32 bytes).
+# The old literal was not decodable base58, so provenance classified it
+# SYNTHETIC and G2 correctly excluded its transactions from the price
+# series — leaving the pipeline with no market data and no fill. An E2E
+# test must exercise the pipeline on data the pipeline will accept.
+ADDR = "F3EQSTKJbZpvSujQCp6rmYuKhm93C6BJEAm5xQSPhkv6"
 
 
 def make_buy(signature: str, block_time: datetime, price=0.001, sol=2.0):

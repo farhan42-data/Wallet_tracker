@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from statistics import median
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Any
 
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,6 +40,9 @@ from app.services.replay.portfolio_simulator import (
 )
 from app.services.intelligence.snapshot import build_snapshot, load_wallet_trades
 from app.services.wallets.provenance import counts_as_evidence
+from app.services.strategy.shared import (
+    build_context, decision_to_copy_skip, evaluate as evaluate_strategy,
+)
 
 logger = get_logger(__name__)
 
@@ -71,6 +74,10 @@ class BacktestConfig:
     min_liquidity_proxy_sol: float = 1.0
     min_wallet_score: float = 50.0
     skip_deteriorating: bool = False
+    # NOTE: there is deliberately NO flag to bypass the shared strategy
+    # evaluator. A bypass flag is how two implementations drift apart
+    # (G2-B Gate B). The intelligent scenario is always evaluated by
+    # strategy/shared.py inside the chronological replay.
     # Portfolio limits, as % of CURRENT equity (ISSUE-08).
     max_position_pct: float = 5.0
     max_token_exposure_pct: float = 10.0
@@ -144,16 +151,42 @@ class SimulatedTrade:
 
         Settleability must not depend on replica_pnl_sol: that is now
         produced by the ledger, not by price discovery.
+
+        PENDING_REPLAY counts as admissible here: the intelligent scenario
+        defers its decision to the chronological replay, so an opportunity
+        awaiting evaluation must still be allowed to reach it. Excluding it
+        would mean no intelligent trade was ever evaluated at all.
         """
         return (
-            self.decision == "COPY"
+            self.decision in ("COPY", PENDING_REPLAY)
             and self.replica_entry_price is not None
             and self.replica_exit_price is not None
         )
     # As-of intelligence captured at decision time (§17, §53).
     wallet_score_at_entry: Optional[float] = None
     wallet_trend_at_entry: Optional[str] = None
+
+    # ── Separated lifecycle stages (G2-B §3) ────────────────────────
+    # A COPY that the ledger could not fund is NOT a fill. Collapsing
+    # these made an unfunded decision look like an execution.
+    decision_stage: Optional[str] = None       # COPY / SKIP / WATCH
+    risk_stage: Optional[str] = None           # APPROVED / REJECTED / N_A
+    funding_stage: Optional[str] = None        # FUNDED / FUNDING_REJECTED
+    execution_stage: Optional[str] = None      # FILLED / NO_FILL
+    settlement_stage: Optional[str] = None     # SETTLED / UNSETTLED
+    portfolio_state_at_decision: Optional[dict] = None
+    # The point-in-time snapshot used for the decision, carried so the
+    # replay can evaluate with the SAME intelligence price discovery saw.
+    intelligence_snapshot: Optional[Any] = None
+    strategy_version: Optional[str] = None
+    scoring_version: Optional[str] = None
+    risk_version: Optional[str] = None
     known_trades_at_entry: Optional[int] = None
+
+
+# Provisional decision marker used between price discovery and the
+# chronological replay. Never a terminal state.
+PENDING_REPLAY = "PENDING_REPLAY"
 
 
 def _decide(
@@ -163,67 +196,32 @@ def _decide(
     snapshot,
     cfg: BacktestConfig,
 ) -> tuple:
-    """Deterministic COPY/SKIP for the intelligent scenario (§53 C).
+    """Baseline-scenario admission only (G2-B Gate B).
 
-    The other scenarios do not filter; only `intelligent` selects.
+    This function used to contain a SECOND strategy implementation — score,
+    deviation, liquidity and trend gates that the live path does not use.
+    A config flag was the only thing keeping production off it, which meant
+    the two semantics could diverge at any time.
+
+    Those gates are gone. The intelligent scenario is evaluated exclusively
+    by `strategy/shared.py` inside the chronological replay, where current
+    portfolio state is known. What remains here is the counterfactual
+    baselines' admission rule, which is deliberately "take everything" and
+    is not a strategy.
     """
-    reasons: List[str] = []
-
-    if cfg.copy_mode != MODE_INTELLIGENT:
-        return "COPY", ["Scenario copies all eligible trades."]
-
-    if deviation_pct is None:
-        return "SKIP", ["No executable price at our detection time."]
-    # §25: only ADVERSE movement should be punished. A negative deviation
-    # means the price fell after the source bought, so we enter cheaper than
-    # they did — that is favourable, not a reason to skip. Guard the
-    # magnitude of adverse moves, and bound favourable ones separately
-    # because an extreme drop usually signals something broke.
-    if deviation_pct > cfg.max_entry_deviation_pct:
-        return "SKIP", [
-            f"Price moved +{deviation_pct:.2f}% against us before we could "
-            f"enter (limit +{cfg.max_entry_deviation_pct}%)."
-        ]
-    if deviation_pct < -cfg.max_favourable_deviation_pct:
-        return "SKIP", [
-            f"Price collapsed {deviation_pct:.2f}% immediately after the "
-            f"source entry — a drop that large usually means the source is "
-            f"exiting into us or liquidity vanished, not a discount."
-        ]
-    if liquidity is not None and liquidity < cfg.min_liquidity_proxy_sol:
-        return "SKIP", [
-            f"Traded volume around entry ({liquidity:.2f} SOL) below "
-            f"{cfg.min_liquidity_proxy_sol} SOL threshold."
-        ]
-    # §17/§18: the score used here is computed AS OF this trade's entry
-    # time, from outcomes already known then — never today's score.
-    if snapshot is not None and snapshot.is_scorable:
-        if snapshot.overall_score < cfg.min_wallet_score:
-            return "SKIP", [
-                f"Wallet score {snapshot.overall_score:.0f} as of "
-                f"{snapshot.as_of:%Y-%m-%d %H:%M} is below "
-                f"{cfg.min_wallet_score:.0f}."
-            ]
-        if snapshot.trend == "DETERIORATING" and cfg.skip_deteriorating:
-            return "SKIP", [
-                "Wallet edge was deteriorating at this point in its history."
-            ]
-
-    reasons.append(f"Entry deviation {deviation_pct:+.2f}% within tolerance.")
-    if liquidity is not None:
-        reasons.append(f"Volume proxy {liquidity:.2f} SOL at entry.")
-    if snapshot is not None and snapshot.is_scorable:
-        reasons.append(
-            f"Wallet score {snapshot.overall_score:.0f} as of entry "
-            f"({snapshot.completed_trades} completed trades known, "
-            f"trend {snapshot.trend})."
+    if cfg.copy_mode == MODE_INTELLIGENT:
+        # Unreachable by construction: the intelligent path defers to the
+        # shared evaluator. Raising rather than returning a decision means
+        # a future refactor that reintroduces a bypass fails loudly here
+        # instead of silently producing divergent research.
+        raise RuntimeError(
+            "The intelligent scenario must be evaluated by "
+            "strategy/shared.py inside the portfolio replay. Reaching "
+            "_decide() means a second strategy implementation was "
+            "reintroduced."
         )
-    else:
-        reasons.append(
-            "No wallet score was computable at this point in history "
-            "(insufficient prior completed trades)."
-        )
-    return "COPY", reasons
+
+    return "COPY", ["Scenario copies all eligible trades."]
 
 
 def _simulate_perfect(trade, sim, cfg) -> "SimulatedTrade":
@@ -312,17 +310,35 @@ def simulate_trade(
         (raw_entry - trade.entry_price_sol) / trade.entry_price_sol * 100.0
     )
 
-    decision, reasons = _decide(
-        trade, sim.entry_deviation_pct, sim.liquidity_proxy_sol, snapshot, cfg
-    )
+    # Carried so the replay can evaluate with the SAME point-in-time
+    # intelligence that price discovery used.
+    sim.intelligence_snapshot = snapshot
+
     if snapshot is not None:
         sim.wallet_score_at_entry = snapshot.overall_score
         sim.wallet_trend_at_entry = snapshot.trend
         sim.known_trades_at_entry = snapshot.completed_trades
-    sim.decision = decision
-    sim.decision_reasons = reasons
-    if decision != "COPY":
-        return sim
+
+    if cfg.copy_mode == MODE_INTELLIGENT:
+        # The real decision happens inside the chronological replay, where
+        # current portfolio state is known (G2-B §1). Provisionally admit
+        # the opportunity so its prices are discovered; the replay decides.
+        # A distinct provisional marker, NOT "COPY". An opportunity that
+        # never reaches the replay (no executable price, so unsettleable)
+        # must not retain an admission it never received (G2-B Gate C).
+        sim.decision = PENDING_REPLAY
+        sim.decision_reasons = [
+            "Pending evaluation against portfolio state during replay."
+        ]
+    else:
+        decision, reasons = _decide(
+            trade, sim.entry_deviation_pct, sim.liquidity_proxy_sol,
+            snapshot, cfg,
+        )
+        sim.decision = decision
+        sim.decision_reasons = reasons
+        if decision != "COPY":
+            return sim
 
     slip, _fee = cfg.multipliers()
 
@@ -415,6 +431,65 @@ def _run_portfolio(sims, cfg: BacktestConfig) -> PortfolioSimulator:
     opened: Dict[int, str] = {}
     for when, _order, idx, kind, s in events:
         if kind == "OPEN":
+            # ── Strategy + risk against the CURRENT ledger (G2-B §1) ──
+            # Evaluated here, inside the chronological replay, so the
+            # context reflects capital as it actually stood at this
+            # moment — not the initial capital for every trade.
+            if cfg.copy_mode == MODE_INTELLIGENT:
+                state = portfolio.portfolio_state(s.token_address)
+                s.portfolio_state_at_decision = {
+                    "cash_sol": round(state.cash_sol, 8),
+                    "equity_sol": round(state.equity_sol, 8),
+                    "total_exposure_sol": round(state.total_exposure_sol, 8),
+                    "token_exposure_sol": round(state.token_exposure_sol, 8),
+                    "open_positions": state.open_positions,
+                    "daily_realized_pnl_sol": round(
+                        state.daily_realized_pnl_sol, 8
+                    ),
+                }
+                ctx = build_context(
+                    timestamp=s.source_entry_time,
+                    wallet_address=s.source_wallet_address or "",
+                    token_address=s.token_address,
+                    side="BUY",
+                    source_price_sol=s.source_entry_price or 0.0,
+                    executable_price_sol=s.replica_entry_price,
+                    intelligence=s.intelligence_snapshot,
+                    detection_latency_ms=int(cfg.latency_seconds * 1000),
+                    source_value_sol=s.source_value_sol,
+                    liquidity_sol=s.liquidity_proxy_sol,
+                    price_quality=(
+                        "EXACT" if s.replica_entry_price else "MISSING"
+                    ),
+                    cash_sol=state.cash_sol,
+                    equity_sol=state.equity_sol,
+                    total_exposure_sol=state.total_exposure_sol,
+                    token_exposure_sol=state.token_exposure_sol,
+                    daily_realized_pnl_sol=state.daily_realized_pnl_sol,
+                )
+                decision = evaluate_strategy(ctx)
+                s.strategy_version = decision.strategy_version
+                s.scoring_version = decision.scoring_version
+                s.risk_version = decision.risk_version
+                s.decision_stage = (
+                    "COPY" if decision.action.startswith("COPY")
+                    else decision.action
+                )
+                s.risk_stage = (
+                    "APPROVED" if decision.risk_approved
+                    else ("REJECTED" if decision.action.startswith("COPY")
+                          else "NOT_REACHED")
+                )
+                action, reasons = decision_to_copy_skip(decision)
+                s.decision = action
+                s.decision_reasons = reasons
+                if action != "COPY":
+                    s.funding_stage = "NOT_ATTEMPTED"
+                    s.execution_stage = "NO_FILL"
+                    s.replica_pnl_sol = None
+                    s.replica_return_pct = None
+                    continue
+
             requested = portfolio.equity_sol * (cfg.position_pct / 100.0)
             r = portfolio.open_position(
                 token_address=s.token_address,
@@ -430,8 +505,12 @@ def _run_portfolio(sims, cfg: BacktestConfig) -> PortfolioSimulator:
                 opened[idx] = r.position.position_id
                 s.replica_position_sol = r.allocated_sol
                 s.replica_qty = r.position.quantity
+                s.funding_stage = "FUNDED"
+                s.execution_stage = "FILLED"
             else:
-                # Not funded — it never happened. No synthetic P&L.
+                # Approved but unfundable is NOT a fill (G2-B §3).
+                s.funding_stage = "FUNDING_REJECTED"
+                s.execution_stage = "NO_FILL"
                 s.replica_pnl_sol = None
                 s.replica_return_pct = None
         else:
@@ -454,6 +533,24 @@ def _run_portfolio(sims, cfg: BacktestConfig) -> PortfolioSimulator:
             )
             if s.source_return_pct is not None and s.replica_return_pct is not None:
                 s.execution_drag_pct = s.replica_return_pct - s.source_return_pct
+
+    # Any opportunity that never entered the replay was never evaluated and
+    # never funded. Resolve it explicitly rather than leaving a provisional
+    # marker that a consumer might read as an admission.
+    for s_ in sims:
+        if s_.decision == PENDING_REPLAY:
+            s_.decision = "SKIP"
+            s_.decision_stage = "NOT_EVALUATED"
+            s_.funding_stage = "NOT_ATTEMPTED"
+            s_.execution_stage = "NO_FILL"
+            s_.settlement_stage = "UNSETTLED"
+            s_.decision_reasons = [
+                "No executable price at the required execution time, so the "
+                "opportunity never reached evaluation. Not a rejection — "
+                "there was nothing to act on."
+            ]
+            s_.replica_pnl_sol = None
+            s_.replica_return_pct = None
 
     return portfolio
 

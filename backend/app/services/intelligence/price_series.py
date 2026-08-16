@@ -49,8 +49,12 @@ class TokenPriceSeries:
 
     # A print older/newer than this is too stale to call EXACT.
     EXACT_TOLERANCE_SECONDS = 90
-    # Beyond this gap we refuse to interpolate at all.
+    # Beyond this gap we refuse to interpolate at all (diagnostics only).
     MAX_INTERPOLATION_SECONDS = 3600
+    # How long we are willing to wait after the execution time for a real
+    # print before declaring the trade unsettleable. A copier who cannot
+    # transact within this window did not get a fill.
+    MAX_EXECUTION_WAIT_SECONDS = 300
 
     def __init__(self, token_address: str, points: List[PricePoint]):
         self.token_address = token_address
@@ -64,60 +68,120 @@ class TokenPriceSeries:
     def first_seen(self) -> Optional[datetime]:
         return self.points[0].timestamp if self.points else None
 
-    def price_at(self, when: datetime) -> PriceLookup:
-        """Best available executable price at `when`.
+    def executable_price_at(self, when: datetime) -> PriceLookup:
+        """The price we could ACTUALLY have transacted at (G2 §2).
 
-        Prefers the first real print at-or-after `when`, because a copier
-        executing after a delay transacts against a *later* print, never an
-        earlier one. Looking backwards would flatter the backtest.
+        Strictly causal: the first real observed print at or after `when`,
+        within `MAX_EXECUTION_WAIT_SECONDS`. Nothing else is a fill.
+
+        Three things are deliberately NOT done here:
+
+        - No interpolation. Blending a print before with a print after
+          manufactures a price that never traded, using a future print to
+          do it.
+        - No carry-forward. An earlier print is evidence of where the
+          token traded THEN; executing against it pretends we filled in
+          the past.
+        - No widening of the window to find something. If no print exists
+          in the window the answer is MISSING and the trade is
+          unsettleable.
         """
         if not self.points:
-            return PriceLookup(None, DataQuality.MISSING, note="No price prints for token.")
+            return PriceLookup(
+                None, DataQuality.MISSING, note="No price prints for token."
+            )
 
         idx = bisect.bisect_left(self._times, when)
+        after = self.points[idx] if idx < len(self.points) else None
 
+        if after is None:
+            return PriceLookup(
+                None, DataQuality.MISSING,
+                note=(
+                    "No observed print at or after the execution time. The "
+                    "trade is unsettleable rather than filled at a past "
+                    "price."
+                ),
+            )
+
+        gap = (after.timestamp - when).total_seconds()
+        if gap > self.MAX_EXECUTION_WAIT_SECONDS:
+            return PriceLookup(
+                None, DataQuality.MISSING,
+                note=(
+                    f"Next observed print is {gap:.0f}s after execution "
+                    f"time, beyond the {self.MAX_EXECUTION_WAIT_SECONDS}s "
+                    f"window. No executable fill."
+                ),
+            )
+
+        quality = (
+            DataQuality.EXACT if gap <= self.EXACT_TOLERANCE_SECONDS
+            else DataQuality.ESTIMATED
+        )
+        return PriceLookup(
+            after.price_sol, quality, after.timestamp, gap,
+            note=(
+                None if quality == DataQuality.EXACT
+                else f"First observed print {gap:.0f}s after execution time."
+            ),
+        )
+
+    def price_at(self, when: datetime) -> PriceLookup:
+        """Executable price. Alias kept so callers cannot pick the wrong one.
+
+        This used to interpolate and carry forward; both are now confined
+        to `diagnostic_price_at` and are never used as a fill.
+        """
+        return self.executable_price_at(when)
+
+    def diagnostic_price_at(self, when: datetime) -> PriceLookup:
+        """Interpolated/carried price for RESEARCH DIAGNOSTICS ONLY.
+
+        Uses prints on both sides of `when`, so it is NOT causal and must
+        never be used as an executable fill or as a model feature. It
+        exists to describe what the market was doing around a moment, not
+        what we could have traded at.
+        """
+        if not self.points:
+            return PriceLookup(None, DataQuality.MISSING, note="No price prints.")
+
+        idx = bisect.bisect_left(self._times, when)
         after = self.points[idx] if idx < len(self.points) else None
         before = self.points[idx - 1] if idx > 0 else None
 
-        if after is not None:
-            gap = (after.timestamp - when).total_seconds()
-            if gap <= self.EXACT_TOLERANCE_SECONDS:
-                return PriceLookup(
-                    after.price_sol, DataQuality.EXACT, after.timestamp, gap
-                )
-
-        # No close print ahead — interpolate between surrounding prints.
         if before is not None and after is not None:
             span = (after.timestamp - before.timestamp).total_seconds()
-            if span <= self.MAX_INTERPOLATION_SECONDS and span > 0:
+            if 0 < span <= self.MAX_INTERPOLATION_SECONDS:
                 frac = (when - before.timestamp).total_seconds() / span
-                interpolated = (
-                    before.price_sol + (after.price_sol - before.price_sol) * frac
+                value = (
+                    before.price_sol
+                    + (after.price_sol - before.price_sol) * frac
                 )
                 return PriceLookup(
-                    interpolated,
-                    DataQuality.ESTIMATED,
-                    after.timestamp,
+                    value, DataQuality.ESTIMATED, after.timestamp,
                     (after.timestamp - when).total_seconds(),
-                    note=f"Interpolated across a {span:.0f}s gap.",
+                    note=(
+                        f"DIAGNOSTIC ONLY — interpolated across a {span:.0f}s "
+                        f"gap using a future print. Not executable."
+                    ),
                 )
 
-        # Only a stale print behind us.
         if before is not None:
             age = (when - before.timestamp).total_seconds()
             if age <= self.MAX_INTERPOLATION_SECONDS:
                 return PriceLookup(
-                    before.price_sol,
-                    DataQuality.ESTIMATED,
-                    before.timestamp,
-                    -age,
-                    note=f"Carried forward a {age:.0f}s-old print.",
+                    before.price_sol, DataQuality.ESTIMATED,
+                    before.timestamp, -age,
+                    note=(
+                        f"DIAGNOSTIC ONLY — carried a {age:.0f}s-old print "
+                        f"forward. Not executable."
+                    ),
                 )
 
         return PriceLookup(
-            None,
-            DataQuality.MISSING,
-            note="Nearest price print is outside the usable window.",
+            None, DataQuality.MISSING,
+            note="No usable print for diagnostics.",
         )
 
     def path_after(
@@ -130,15 +194,24 @@ class TokenPriceSeries:
             tail = [p for p in tail if p.timestamp <= until]
         return tail
 
-    def liquidity_proxy_sol(self, when: datetime, window_minutes: int = 30) -> Optional[float]:
-        """Traded SOL volume around `when`.
+    def liquidity_proxy_sol(
+        self, when: datetime, window_minutes: int = 30
+    ) -> Optional[float]:
+        """Traded SOL volume in the `window_minutes` BEFORE `when` (G2 §3).
 
-        This is a *volume* proxy, not pool depth — named accordingly so it is
-        never mistaken for true liquidity (§16 forbids overclaiming).
+        This is a *volume* proxy, not pool depth — named accordingly so it
+        is never mistaken for true liquidity (§16 forbids overclaiming).
+
+        The window used to be `when ± 30 minutes`, which let volume that
+        had not happened yet influence a decision made at `when`. It is now
+        strictly backward-looking: only prints at or before `when` count,
+        so appending later trades cannot change the value.
         """
         lo = when - timedelta(minutes=window_minutes)
-        hi = when + timedelta(minutes=window_minutes)
-        vol = sum(p.volume_sol for p in self.points if lo <= p.timestamp <= hi)
+        vol = sum(
+            p.volume_sol for p in self.points
+            if lo <= p.timestamp <= when
+        )
         return vol or None
 
 
@@ -146,16 +219,36 @@ async def build_price_series(
     db: AsyncSession,
     token_addresses: Optional[List[str]] = None,
 ) -> Dict[str, TokenPriceSeries]:
-    """Build price series for tokens from every stored swap print.
+    """Build price series for tokens from stored swap prints.
 
-    Prints come from all ingested wallets, so tracking more wallets that
-    traded the same token yields a denser, more accurate series.
+    Prints come from ingested wallets, so tracking more wallets that traded
+    the same token yields a denser series.
+
+    Provenance is enforced here (G2 §8). Excluding a fixture wallet from
+    the research COHORT is not enough: its transactions would otherwise
+    still become market-price observations that every other subsystem
+    reads. A synthetic print is not a market price.
     """
+    from app.models.wallet import TrackedWallet
+    from app.services.wallets.provenance import counts_as_evidence
+
+    wallet_rows = (await db.execute(
+        select(TrackedWallet.id, TrackedWallet.address, TrackedWallet.wallet_type)
+    )).all()
+    evidence_wallet_ids = {
+        wid for wid, addr, wtype in wallet_rows
+        if counts_as_evidence(addr, wtype)
+    }
+
     query = select(WalletTransaction).where(
         WalletTransaction.is_swap == True,
         WalletTransaction.success == True,
         WalletTransaction.value_sol.isnot(None),
     )
+    if evidence_wallet_ids:
+        query = query.where(
+            WalletTransaction.wallet_id.in_(list(evidence_wallet_ids))
+        )
     rows = (await db.execute(query)).scalars().all()
 
     buckets: Dict[str, List[PricePoint]] = {}

@@ -188,6 +188,31 @@ class PortfolioSimulator:
             total += mv
         return total
 
+    def portfolio_state(self, token_address: Optional[str] = None):
+        """Read-only ledger state for the strategy/risk context (G2-B §1).
+
+        The backtest previously handed the strategy `initial_capital` for
+        every trade, so trade #400 was evaluated as though the portfolio
+        were untouched. Live evaluates against evolving state; this makes
+        the backtest do the same.
+
+        Strictly a snapshot of what has ALREADY happened — it contains no
+        information about trades not yet replayed, which is what keeps the
+        historical decision causal.
+        """
+        from app.services.strategy.runtime import PortfolioState
+
+        return PortfolioState(
+            equity_sol=self.equity_sol,
+            cash_sol=self.cash_sol,
+            total_exposure_sol=self.reserved_sol,
+            token_exposure_sol=(
+                self.token_exposure_sol(token_address) if token_address else 0.0
+            ),
+            daily_realized_pnl_sol=self.realized_pnl_sol,
+            open_positions=len(self._open),
+        )
+
     @property
     def open_positions(self) -> List[SimPosition]:
         return list(self._open.values())

@@ -54,7 +54,9 @@ def make_swap(signature, block_time, *, buy: bool, price: float, sol: float):
 async def wallet_with_history():
     """A tracked wallet with enough completed trades to be scorable."""
     uid = uuid.UUID("00000000-0000-0000-0000-0000000000e2")
-    addr = "E2ETestWallet1111111111111111111111111111"
+    # See note in test_activity_e2e.py: must be valid base58/32 bytes
+    # so provenance classifies it REAL and its prints are admissible.
+    addr = "HcU7y71QVaiJzNxysfUH8LLHrrMAhHBHBiUwei1crNFt"
 
     async with db_module.async_session_factory() as db:
         # Clean any prior run.
