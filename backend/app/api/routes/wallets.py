@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.services.scope import SINGLE_TENANT_USER_ID
 from app.models.wallet import TrackedWallet, WalletProfile, WalletMetrics, WalletStatus
 from app.models.transaction import WalletTrade
 from app.services.worker import jobs
@@ -32,9 +33,9 @@ from app.services.wallets.status import (
 router = APIRouter()
 
 # Hardcoded user ID until auth is wired up (first user bootstrap)
-DEFAULT_USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
-
-
+# Tenant identity comes from the shared scope context, never a local
+# constant (G2-B Gate J). Aliased here for existing call sites.
+DEFAULT_USER_ID = SINGLE_TENANT_USER_ID
 # ── Request/Response Schemas ────────────────────────────────────────
 
 

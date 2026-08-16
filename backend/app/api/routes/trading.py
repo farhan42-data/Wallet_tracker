@@ -15,15 +15,16 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.services.scope import SINGLE_TENANT_USER_ID
 from app.models.position import UserPosition, PaperPosition, TradeIntent, ExecutionState
 from app.models.decision import Decision, Signal
 from app.services.runtime import state as runtime
 
 router = APIRouter()
 
-DEFAULT_USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
-
-
+# Tenant identity comes from the shared scope context, never a local
+# constant (G2-B Gate J). Aliased here for existing call sites.
+DEFAULT_USER_ID = SINGLE_TENANT_USER_ID
 class TradingModeResponse(BaseModel):
     mode: str
     is_paused: bool

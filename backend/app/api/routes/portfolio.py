@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.services.scope import SINGLE_TENANT_USER_ID
 from app.models.wallet import TrackedWallet
 from app.models.position import UserPosition
 from app.models.decision import Decision, RiskEvent
@@ -19,8 +20,9 @@ from app.services.runtime import state as runtime
 
 router = APIRouter()
 
-DEFAULT_USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
-
+# Tenant identity comes from the shared scope context, never a local
+# constant (G2-B Gate J). Aliased here for existing call sites.
+DEFAULT_USER_ID = SINGLE_TENANT_USER_ID
 PERIOD_MAP = {
     "1d": timedelta(days=1),
     "7d": timedelta(days=7),

@@ -26,7 +26,15 @@ from app.models.decision import Signal, Decision, RiskEvent
 from app.models.position import PaperOrder, PaperPosition
 from app.models.wallet import TrackedWallet, WalletMetrics, WalletScoreSnapshot
 
-DEFAULT_USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
+# Tenant scope comes from the shared context, not a local constant
+# (G2-B Gate J). Kept as a module alias only for backward compatibility
+# with callers that have not been migrated; new code must take a ctx.
+from app.services.scope import (
+    SINGLE_TENANT_USER_ID, TenantContext, admissible_wallets, scope_note,
+    wallet_filters,
+)
+
+DEFAULT_USER_ID = SINGLE_TENANT_USER_ID
 
 
 def _no_data(reason: str, **extra) -> dict:
@@ -50,10 +58,16 @@ def _percentile(values: Sequence[float], p: float) -> Optional[float]:
 # ── Paper portfolio ─────────────────────────────────────────────────
 
 
-async def paper_overview(db: AsyncSession, starting_capital_sol: float = 10.0) -> dict:
+async def paper_overview(
+    db: AsyncSession,
+    starting_capital_sol: float = 10.0,
+    ctx: Optional[TenantContext] = None,
+) -> dict:
     """Live paper-trading portfolio, from persisted positions (§5)."""
     positions = (await db.execute(
-        select(PaperPosition).where(PaperPosition.user_id == DEFAULT_USER_ID)
+        select(PaperPosition).where(PaperPosition.user_id == (
+            ctx or TenantContext.single_tenant()
+        ).user_id)
     )).scalars().all()
 
     if not positions:
@@ -568,14 +582,34 @@ async def latency_analytics(db: AsyncSession) -> dict:
     }
 
 
-async def wallet_analytics(db: AsyncSession) -> dict:
-    """Per-wallet intelligence, including recent-form ladder (§13, §14)."""
+async def wallet_analytics(
+    db: AsyncSession, ctx: Optional[TenantContext] = None
+) -> dict:
+    """Per-wallet intelligence, including recent-form ladder (§13, §14).
+
+    Scope-bounded (G2-B Gate D). Operational analytics shows every wallet
+    the tenant tracks, but each row states its provenance and research
+    eligibility explicitly, and non-evidence wallets are excluded from the
+    aggregate research figures rather than quietly counted.
+    """
+    from app.services.wallets.eligibility import evaluate_wallet
+
+    ctx = ctx or TenantContext.single_tenant(include_non_evidence=True)
+
     wallets = (await db.execute(
-        select(TrackedWallet).where(TrackedWallet.user_id == DEFAULT_USER_ID)
+        select(TrackedWallet).where(*wallet_filters(ctx))
     )).scalars().all()
 
     if not wallets:
-        return _no_data("No wallets are being tracked.")
+        return _no_data(
+            "No wallets are being tracked in this scope.",
+            **scope_note(ctx, "tracked_wallets"),
+        )
+
+    eligibility = {
+        w.id: await evaluate_wallet(db, w, expected_user_id=ctx.user_id)
+        for w in wallets
+    }
 
     out = []
     for w in wallets:
@@ -589,6 +623,7 @@ async def wallet_analytics(db: AsyncSession) -> dict:
             .limit(1)
         )).scalar_one_or_none()
 
+        elig = eligibility[w.id]
         ladder = (snap.horizon_ladder or {}) if snap else {}
         out.append({
             "wallet_address": w.address,
@@ -623,10 +658,38 @@ async def wallet_analytics(db: AsyncSession) -> dict:
                 None if snap else
                 "This wallet has not been analysed yet — run ingestion."
             ),
+            # Explicit boundary reporting (G2-B §7): never hide an
+            # excluded wallet, never count it as research evidence.
+            "provenance": elig.provenance,
+            "operational_status": (
+                "ACTIVE" if w.is_active else "REMOVED_FROM_TRACKING"
+            ),
+            "research_eligible": elig.eligible,
+            "eligibility_reason": elig.reason,
+            "counts_as_research_evidence": elig.eligible,
+            "settled_trades": elig.settled_trade_count,
         })
 
     out.sort(key=lambda x: (x["overall_score"] is None, -(x["overall_score"] or 0)))
-    return {"data_available": True, "wallets": out, "count": len(out)}
+
+    research_rows = [r for r in out if r["counts_as_research_evidence"]]
+    return {
+        "data_available": True,
+        "wallets": out,
+        "count": len(out),
+        # Aggregates cover ONLY research-eligible wallets. The tracked
+        # count and the research count are different populations and are
+        # reported separately so they cannot be conflated.
+        "research_population": {
+            "tracked_wallets": len(out),
+            "research_eligible_wallets": len(research_rows),
+            "excluded_wallets": len(out) - len(research_rows),
+            "total_settled_trades": sum(
+                r["settled_trades"] or 0 for r in research_rows
+            ),
+        },
+        **scope_note(ctx, "tracked_wallets + wallet_score_snapshots"),
+    }
 
 
 async def analytics_overview(db: AsyncSession) -> dict:
