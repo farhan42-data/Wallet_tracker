@@ -98,13 +98,24 @@ class HeliusProvider(BlockchainDataProvider):
         wallet_address: str,
         max_transactions: int = 2000,
         page_size: int = 100,
+        start_cursor: str | None = None,
+        on_page=None,
     ):
         """Yield pages of a wallet's history, walking backwards in time.
 
-        Helius paginates with a `before` signature cursor. Stops when a page
-        comes back short (no more history) or the cap is reached.
+        Helius paginates with a `before` signature cursor.
+
+        `start_cursor` resumes a previous run: pass the cursor recorded
+        after the last successfully persisted page and fetching continues
+        from there instead of re-walking the whole history.
+
+        `on_page(cursor, exhausted)` is invoked after each yielded page so
+        the caller can persist progress. It is called AFTER the consumer
+        has processed the page, which is what makes resumption safe — a
+        crash mid-page simply replays that page, and the unique-signature
+        constraint makes the replay a no-op.
         """
-        before: str | None = None
+        before: str | None = start_cursor
         fetched = 0
 
         while fetched < max_transactions:
@@ -115,6 +126,8 @@ class HeliusProvider(BlockchainDataProvider):
                 limit=min(page_size, remaining),
             )
             if not batch:
+                if on_page:
+                    await on_page(before, True)
                 return
 
             yield batch
@@ -122,8 +135,10 @@ class HeliusProvider(BlockchainDataProvider):
 
             # Cursor must be the raw signature of the oldest tx in the page.
             before = batch[-1].signature
-
-            if len(batch) < min(page_size, remaining):
+            exhausted = len(batch) < min(page_size, remaining)
+            if on_page:
+                await on_page(before, exhausted)
+            if exhausted:
                 return
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))

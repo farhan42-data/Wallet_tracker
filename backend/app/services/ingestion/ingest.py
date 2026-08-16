@@ -44,6 +44,9 @@ class IngestionResult:
     ambiguous_swaps: int = 0
     oldest_block_time: Optional[datetime] = None
     newest_block_time: Optional[datetime] = None
+    # Resumption bookkeeping (G2 §4).
+    resumed_from: Optional[str] = None
+    complete: bool = False
     errors: List[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -103,6 +106,7 @@ async def ingest_wallet_history(
     wallet: TrackedWallet,
     max_transactions: int = 1000,
     provider: Optional[HeliusProvider] = None,
+    resume: bool = True,
 ) -> IngestionResult:
     """Pull and persist a wallet's transaction history.
 
@@ -112,9 +116,28 @@ async def ingest_wallet_history(
     owns_provider = provider is None
     provider = provider or HeliusProvider()
 
+    # Resume from the last successfully persisted page (G2 §4). Replaying
+    # the boundary page is harmless: the unique-signature constraint makes
+    # re-inserting it a no-op.
+    resume_cursor = None if resume is False else wallet.ingestion_cursor
+    result.resumed_from = resume_cursor
+    wallet.ingestion_started_at = datetime.now(timezone.utc)
+    wallet.last_ingestion_error = None
+    exhausted = False
+
+    async def _record_progress(cursor, is_exhausted):
+        """Persist the cursor after each page so a crash loses at most one."""
+        nonlocal exhausted
+        exhausted = is_exhausted
+        wallet.ingestion_cursor = cursor
+        await db.flush()
+
     try:
         async for page in provider.iter_wallet_history(
-            wallet.address, max_transactions=max_transactions
+            wallet.address,
+            max_transactions=max_transactions,
+            start_cursor=resume_cursor,
+            on_page=_record_progress,
         ):
             result.fetched += len(page)
 
@@ -154,8 +177,17 @@ async def ingest_wallet_history(
             select(func.count()).select_from(WalletTransaction)
             .where(WalletTransaction.wallet_id == wallet.id)
         )).scalar() or 0
-        wallet.history_ingested = True
+        # Completion is only claimed when pagination genuinely exhausted.
+        # Stopping at the max_transactions cap leaves history PARTIAL, and
+        # a partial wallet must not become research-eligible.
+        wallet.history_complete = bool(exhausted)
+        wallet.history_ingested = bool(exhausted)
+        result.complete = bool(exhausted)
         wallet.last_ingestion_at = datetime.now(timezone.utc)
+        if exhausted:
+            wallet.ingestion_completed_at = datetime.now(timezone.utc)
+            # Nothing left to resume from.
+            wallet.ingestion_cursor = None
         if result.oldest_block_time:
             wallet.oldest_transaction_at = result.oldest_block_time
         if result.newest_block_time:
@@ -176,6 +208,12 @@ async def ingest_wallet_history(
     except Exception as e:
         result.errors.append(f"{type(e).__name__}: {e}")
         wallet.status = WalletStatus.ERROR
+        # Recorded so the UI reports FAILED with a reason rather than an
+        # ambiguous "not running". The cursor is deliberately KEPT so the
+        # next attempt resumes instead of restarting.
+        wallet.last_ingestion_error = f"{type(e).__name__}: {e}"[:512]
+        wallet.history_complete = False
+        wallet.history_ingested = False
         db.add(SystemEvent(
             event_type="WALLET_INGEST_FAILED",
             severity="CRITICAL",

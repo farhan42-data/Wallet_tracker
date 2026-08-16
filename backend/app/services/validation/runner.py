@@ -31,6 +31,8 @@ from app.services.replay.backtest_engine import (
     BacktestConfig, _run_portfolio, simulate_trade,
 )
 from app.services.strategy.runtime import STRATEGY_VERSION
+from app.services.research.cohort import freeze_cohort, load_cohort_wallets
+from app.services.wallets.provenance import counts_as_evidence
 from app.services.validation.splits import (
     Observation, SplitConfig, build_walk_forward_folds, split_wallets_for_holdout,
     is_real_wallet_address,
@@ -241,8 +243,10 @@ async def _run_wallet_holdout(
     ineligible = []
     synthetic = []
     for w in wallets:
-        # Seeded test fixtures are not evidence. Excluded before counting.
-        if not is_real_wallet_address(w.address):
+        # Seeded test fixtures are not evidence. Provenance is the
+        # authority, so an explicitly-marked fixture is excluded even when
+        # its address is structurally valid (G1 §4).
+        if not counts_as_evidence(w.address, getattr(w, "wallet_type", None)):
             synthetic.append(w.address)
             continue
         settled = [
@@ -342,17 +346,27 @@ async def run_walk_forward(
     experiment_id = uuid.uuid4()
     started = datetime.now(timezone.utc)
 
-    wallets = (await db.execute(
-        select(TrackedWallet).where(
-            TrackedWallet.address.in_(vc.wallet_addresses)
-        ) if vc.wallet_addresses else select(TrackedWallet)
-    )).scalars().all()
+    # ── Frozen cohort (G2 §6) ───────────────────────────────────────
+    # Previously this loaded every TrackedWallet row unfiltered, so seeded
+    # fixtures entered the walk-forward folds: Phase E ran on 350
+    # observations where the provenance-filtered research pass saw 290 —
+    # a 60-trade gap that was exactly two fixture wallets. The population
+    # is now decided once, by the authoritative eligibility service, and
+    # frozen for the life of the experiment.
+    cohort = await freeze_cohort(
+        db, addresses=vc.wallet_addresses or None,
+    )
+    wallets = await load_cohort_wallets(db, cohort)
 
     if not wallets:
         return {
             "experiment_id": str(experiment_id),
             "status": INSUFFICIENT,
-            "reason": "No tracked wallets matched the request.",
+            "reason": (
+                "No wallet is eligible for research. See the cohort manifest "
+                "for the exclusion reason of every candidate."
+            ),
+            "cohort": cohort.as_dict(),
             "config": vc.as_dict(),
         }
 
@@ -470,6 +484,7 @@ async def run_walk_forward(
         "started_at": started.isoformat(),
         "finished_at": datetime.now(timezone.utc).isoformat(),
         "config": vc.as_dict(),
+        "cohort": cohort.as_dict(),
         "diagnostics": diagnostics,
         "folds": fold_results,
         "distributions": distributions,
@@ -520,6 +535,7 @@ async def run_walk_forward(
                 for f in fold_results
             ],
             "diagnostics": diagnostics,
+            "cohort": cohort.as_dict(),
             "wallet_holdout": holdout,
             "bootstrap": result["bootstrap"],
         },

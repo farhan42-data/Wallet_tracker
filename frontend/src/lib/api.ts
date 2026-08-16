@@ -159,6 +159,21 @@ export const getRiskOverview = () =>
 
 // ── Wallets ─────────────────────────────────────────────────────────
 
+/** The six independent wallet states (G1 §5). */
+export interface WalletStates {
+  tracking: string;
+  ingestion: string;
+  analysis: string;
+  monitoring: string;
+  data_quality: string;
+  provenance: string;
+  total_transactions: number | null;
+  settled_trades: number | null;
+  last_ingestion_at: string | null;
+  last_error: string | null;
+  counts_as_evidence: boolean;
+}
+
 export interface TrackedWallet {
   id: string;
   address: string;
@@ -167,14 +182,65 @@ export interface TrackedWallet {
   is_active: boolean;
   history_ingested: boolean;
   total_transactions: number;
-  skill_score: number | null;
-  win_rate: number | null;
-  total_pnl_sol: number | null;
+  /**
+   * These describe the SOURCE wallet's own trading history — not our
+   * paper or backtest performance. The names say so deliberately.
+   */
+  source_skill_score: number | null;
+  source_win_rate: number | null;
+  source_pnl_sol: number | null;
+  states: WalletStates;
   created_at: string;
 }
 
-export const getTrackedWallets = () =>
-  fetchAPI<{ wallets: TrackedWallet[]; total: number }>("/api/wallets");
+export interface WalletListCounts {
+  returned: number;
+  real_wallets: number;
+  non_evidence_wallets: number;
+  qualified_wallets: number;
+  tiers: Record<string, number>;
+}
+
+export const getTrackedWallets = (includeRemoved = false) =>
+  fetchAPI<{
+    wallets: TrackedWallet[];
+    total: number;
+    counts: WalletListCounts;
+    note: string | null;
+  }>(`/api/wallets${includeRemoved ? "?include_removed=true" : ""}`);
+
+export interface RemovalResult {
+  message: string;
+  operation: string;
+  ok: boolean;
+  address: string;
+  steps: { step: string; status: string; detail: string }[];
+  warnings: string[];
+  retained_records: Record<string, number> | null;
+  deleted_records: Record<string, number> | null;
+}
+
+export const getNonEvidenceWallets = () =>
+  fetchAPI<{ wallets: any[]; total: number; note: string }>(
+    "/api/wallets/maintenance/non-evidence"
+  );
+
+export const getOrphanedWallets = () =>
+  fetchAPI<{ wallets: any[]; total: number; note: string }>(
+    "/api/wallets/maintenance/orphans"
+  );
+
+export const removeOrphanWallet = (walletId: string, purge = false) =>
+  fetchAPI<RemovalResult>(
+    `/api/wallets/maintenance/orphans/${walletId}?purge=${purge}`,
+    { method: "DELETE" }
+  );
+
+export const removeAllNonEvidenceWallets = (purge = false) =>
+  fetchAPI<{ processed: number; succeeded: number; failed: number }>(
+    `/api/wallets/maintenance/non-evidence/remove?purge=${purge}`,
+    { method: "POST" }
+  );
 
 export const addTrackedWallet = (address: string, label?: string) =>
   fetchAPI<TrackedWallet>("/api/wallets", {
@@ -196,10 +262,16 @@ export const updateWalletStatus = (walletId: string, status: string) =>
     body: JSON.stringify({ status }),
   });
 
-export const removeWallet = (walletId: string) =>
-  fetchAPI<{ message: string }>(`/api/wallets/${walletId}`, {
-    method: "DELETE",
-  });
+/**
+ * Remove a wallet. `purge=false` (the default) stops tracking but KEEPS
+ * historical trades and research data; `purge=true` irreversibly deletes
+ * the wallet and every record referencing it.
+ */
+export const removeWallet = (walletId: string, purge = false) =>
+  fetchAPI<RemovalResult>(
+    `/api/wallets/${walletId}?purge=${purge}`,
+    { method: "DELETE" }
+  );
 
 export const triggerIngestion = (walletId: string) =>
   fetchAPI<{ message: string; wallet_id: string }>(
@@ -640,3 +712,31 @@ export const runResearch = (body: Record<string, unknown>) =>
     method: "POST",
     body: JSON.stringify(body),
   });
+
+// ── Research population (G2) ────────────────────────────────────────
+export interface EligibilityDecision {
+  wallet_id: string;
+  wallet_address: string;
+  eligible: boolean;
+  status: string;
+  reason: string | null;
+  reasons: string[];
+  settled_trade_count: number | null;
+  open_trade_count: number | null;
+  unresolved_trade_count: number | null;
+  raw_transaction_count: number | null;
+  data_quality: string;
+  history_start: string | null;
+  history_end: string | null;
+  ingestion_status: string;
+  reconstruction_status: string;
+  provenance: string;
+  checks: { check: string; passed: boolean; observed: unknown; requirement: string }[];
+}
+
+export const getResearchPopulation = () =>
+  fetchAPI<{
+    wallets: EligibilityDecision[];
+    summary: Record<string, any>;
+    note: string;
+  }>("/api/research/population");

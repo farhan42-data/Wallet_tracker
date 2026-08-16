@@ -45,6 +45,23 @@ class TrackedWallet(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
     # Ingestion progress
+    # Provenance (G1 §4). Fixtures seeded for tests are not evidence and
+    # must never inflate a research sample. NULL means "never classified"
+    # and is resolved structurally at read time.
+    wallet_type: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    # Last ingestion failure, so the UI can show FAILED with a reason
+    # instead of an ambiguous "not running".
+    last_ingestion_error: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    # Resumable ingestion state (G2 §4). `ingestion_cursor` is the Helius
+    # `before` signature after the last successfully persisted page, so an
+    # interrupted run continues from there instead of restarting at zero.
+    # `history_complete` is only true once pagination genuinely exhausted —
+    # hitting the max_transactions cap is NOT completion.
+    ingestion_cursor: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    history_complete: Mapped[bool] = mapped_column(Boolean, default=False)
+    ingestion_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ingestion_completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
     history_ingested: Mapped[bool] = mapped_column(Boolean, default=False)
     last_ingestion_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     oldest_transaction_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -53,8 +70,18 @@ class TrackedWallet(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     # Relationships
     user = relationship("User", back_populates="tracked_wallets")
-    profile = relationship("WalletProfile", back_populates="wallet", uselist=False, lazy="selectin")
-    metrics = relationship("WalletMetrics", back_populates="wallet", uselist=False, lazy="selectin")
+    # passive_deletes lets PostgreSQL's ON DELETE CASCADE do the work.
+    # Without it SQLAlchemy tries to de-associate children by setting
+    # wallet_id = NULL, which violates their NOT NULL constraint and makes
+    # deleting a wallet fail outright.
+    profile = relationship(
+        "WalletProfile", back_populates="wallet", uselist=False,
+        lazy="selectin", cascade="all, delete", passive_deletes=True,
+    )
+    metrics = relationship(
+        "WalletMetrics", back_populates="wallet", uselist=False,
+        lazy="selectin", cascade="all, delete", passive_deletes=True,
+    )
 
     __table_args__ = (
         UniqueConstraint("user_id", "address", name="uq_user_wallet"),

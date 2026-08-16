@@ -11,10 +11,64 @@ import {
   removeWallet,
   triggerIngestion,
 } from "@/lib/api";
+import { getResearchPopulation } from "@/lib/api";
 import { cn, shortenAddress, formatPct, pnlColor, formatSOL } from "@/lib/utils";
 
 /** Base58 alphabet — Solana addresses exclude 0, O, I, l. */
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]+$/;
+
+/** Colour for a state value. Unknown/insufficient is never green. */
+const STATE_STYLE: Record<string, string> = {
+  ACTIVE: "bg-emerald-500/15 text-emerald-300",
+  REMOVED: "bg-[var(--bg-tertiary)] text-[var(--text-muted)]",
+  COMPLETED: "bg-emerald-500/15 text-emerald-300",
+  RUNNING: "bg-blue-500/15 text-blue-300",
+  QUEUED: "bg-blue-500/15 text-blue-300",
+  PARTIAL: "bg-amber-500/15 text-amber-300",
+  FAILED: "bg-red-500/15 text-red-300",
+  NEVER_RUN: "bg-[var(--bg-tertiary)] text-[var(--text-muted)]",
+  QUALIFIED: "bg-emerald-500/15 text-emerald-300",
+  INSUFFICIENT_HISTORY: "bg-amber-500/15 text-amber-300",
+  NOT_ANALYSED: "bg-[var(--bg-tertiary)] text-[var(--text-muted)]",
+  CONNECTED: "bg-emerald-500/15 text-emerald-300",
+  REQUESTED_NOT_CONFIRMED: "bg-amber-500/15 text-amber-300",
+  LISTENER_UNAVAILABLE: "bg-red-500/15 text-red-300",
+  NOT_MONITORED: "bg-[var(--bg-tertiary)] text-[var(--text-muted)]",
+  TIER_A: "bg-emerald-500/15 text-emerald-300",
+  TIER_B: "bg-emerald-500/10 text-emerald-400/80",
+  TIER_C: "bg-amber-500/15 text-amber-300",
+  TIER_D: "bg-[var(--bg-tertiary)] text-[var(--text-muted)]",
+  UNKNOWN: "bg-[var(--bg-tertiary)] text-[var(--text-muted)]",
+};
+
+const STATE_HELP: Record<string, string> = {
+  REQUESTED_NOT_CONFIRMED:
+    "The database says MONITORING but the listener holds no subscription for this address.",
+  PARTIAL: "Transactions exist but ingestion never reported completion.",
+  NEVER_RUN: "Historical ingestion has not been run for this wallet.",
+  INSUFFICIENT_HISTORY:
+    "Fewer than 15 settled trades — too little history to score.",
+  NOT_ANALYSED: "Wallet intelligence has not been computed.",
+  TIER_A: "50+ settled trades. Describes evidence volume, not profitability.",
+  TIER_B: "30-49 settled trades.",
+  TIER_C: "15-29 settled trades.",
+  TIER_D: "Fewer than 15 settled trades.",
+  UNKNOWN: "Not measured — this is not the same as zero.",
+};
+
+function StateChip({ value }: { value: string }) {
+  return (
+    <span
+      title={STATE_HELP[value] ?? undefined}
+      className={cn(
+        "rounded px-1.5 py-0.5 text-[10px] font-medium",
+        STATE_STYLE[value] ?? "bg-[var(--bg-tertiary)] text-[var(--text-muted)]"
+      )}
+    >
+      {value}
+    </span>
+  );
+}
 
 function validateSolanaAddress(addr: string): string | null {
   const a = addr.trim();
@@ -151,8 +205,19 @@ function statusStyle(status: string) {
 export default function WalletsPage() {
   const { data, error, isLoading, mutate } = useSWR(
     "tracked-wallets",
-    getTrackedWallets,
+    () => getTrackedWallets(),
     { refreshInterval: 15000 }
+  );
+  const counts = data?.counts;
+  // Research eligibility comes from the one authoritative service, so this
+  // page cannot disagree with what an experiment would actually include.
+  const { data: population } = useSWR(
+    "research-population",
+    getResearchPopulation,
+    { refreshInterval: 30000 }
+  );
+  const eligibilityByAddress = new Map(
+    (population?.wallets ?? []).map((d) => [d.wallet_address, d])
   );
 
   const [showAddModal, setShowAddModal] = useState(false);
@@ -224,18 +289,24 @@ export default function WalletsPage() {
         </div>
       )}
 
-      {/* Ingestion is not available without a blockchain data provider */}
-      <div className="rounded-lg border border-[var(--accent-yellow)]/40 bg-[var(--accent-yellow)]/5 px-4 py-3">
-        <p className="text-xs font-medium text-[var(--accent-yellow)]">
-          Historical ingestion is not running
-        </p>
-        <p className="mt-1 text-xs text-[var(--text-muted)]">
-          Wallets are stored and persist across restarts, but skill scores and
-          trade history stay empty until <code>HELIUS_API_KEY</code> is set and
-          the ingestion worker runs. Empty metrics below are real, not
-          placeholders.
-        </p>
-      </div>
+      {/*
+        Ingestion state is reported per wallet in the table rather than as
+        a blanket banner. A fixed "not running" message asserted a global
+        state that was simply false once ingestion had completed.
+      */}
+      {counts && counts.non_evidence_wallets > 0 && (
+        <div className="rounded-lg border border-[var(--accent-yellow)]/40 bg-[var(--accent-yellow)]/5 px-4 py-3">
+          <p className="text-xs font-medium text-[var(--accent-yellow)]">
+            {counts.non_evidence_wallets} wallet(s) are not real Solana
+            addresses
+          </p>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            They are excluded from every research and analytics population.
+            Removing them from tracking keeps their rows; deleting their data
+            is a separate, irreversible action.
+          </p>
+        </div>
+      )}
 
       {isLoading && !data ? (
         <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-12 text-center">
@@ -254,16 +325,64 @@ export default function WalletsPage() {
           </button>
         </div>
       ) : (
+        <>
+        {counts && (
+          <div className="mb-4 flex flex-wrap items-center gap-4 rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] px-4 py-3 text-xs">
+            <span className="text-[var(--text-secondary)]">
+              <span className="font-semibold text-[var(--text-primary)]">
+                {counts.real_wallets}
+              </span>{" "}
+              real
+            </span>
+            <span className="text-[var(--text-secondary)]">
+              <span className="font-semibold text-[var(--text-primary)]">
+                {counts.qualified_wallets}
+              </span>{" "}
+              qualified (Tier A/B)
+            </span>
+            {counts.non_evidence_wallets > 0 && (
+              <span className="text-amber-300">
+                {counts.non_evidence_wallets} not evidence
+              </span>
+            )}
+            <span className="flex gap-2">
+              {Object.entries(counts.tiers).map(([tier, n]) => (
+                <span key={tier} className="flex items-center gap-1">
+                  <StateChip value={tier} />
+                  <span className="text-[var(--text-muted)]">{n}</span>
+                </span>
+              ))}
+            </span>
+            {population?.summary && (
+              <span className="text-[var(--text-secondary)]">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  {population.summary.eligible}
+                </span>{" "}
+                research-eligible ·{" "}
+                {population.summary.total_settled_trades} settled trades
+              </span>
+            )}
+            <span className="ml-auto text-[var(--text-muted)]">
+              Metrics below describe the SOURCE wallet, not our paper or
+              backtest performance.
+            </span>
+          </div>
+        )}
         <div className="overflow-x-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)]">
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-[var(--border-color)] text-left text-xs uppercase tracking-wider text-[var(--text-muted)]">
                 <th className="px-4 py-3">Wallet</th>
-                <th className="px-4 py-3">Skill</th>
-                <th className="px-4 py-3">P&L</th>
-                <th className="px-4 py-3">Win Rate</th>
+                <th className="px-4 py-3">Source Skill</th>
+                <th className="px-4 py-3">Source P&amp;L</th>
+                <th className="px-4 py-3">Source Win Rate</th>
                 <th className="px-4 py-3">Txs</th>
-                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Tracking</th>
+                <th className="px-4 py-3">Ingestion</th>
+                <th className="px-4 py-3">Analysis</th>
+                <th className="px-4 py-3">Monitoring</th>
+                <th className="px-4 py-3">Tier</th>
+                <th className="px-4 py-3">Research</th>
                 <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
@@ -282,34 +401,113 @@ export default function WalletsPage() {
                         {w.label}
                       </div>
                     )}
+                    {!w.states.counts_as_evidence && (
+                      <div
+                        className="mt-1 inline-block rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300"
+                        title="Not a real Solana public key. Excluded from all research and analytics."
+                      >
+                        {w.states.provenance} — not evidence
+                      </div>
+                    )}
                   </td>
                   <td className="px-4 py-3">
-                    {w.skill_score != null ? (
-                      `${w.skill_score.toFixed(0)}/100`
+                    {w.source_skill_score != null &&
+                    w.states.analysis === "QUALIFIED" ? (
+                      `${w.source_skill_score.toFixed(0)}/100`
                     ) : (
                       <span className="text-xs text-[var(--text-muted)]">
-                        not analyzed
+                        {w.states.analysis === "INSUFFICIENT_HISTORY"
+                          ? "INSUFFICIENT_HISTORY"
+                          : "NOT_ANALYSED"}
                       </span>
                     )}
                   </td>
                   <td
-                    className={cn("px-4 py-3", pnlColor(w.total_pnl_sol ?? 0))}
+                    className={cn(
+                      "px-4 py-3",
+                      w.source_pnl_sol != null ? pnlColor(w.source_pnl_sol) : ""
+                    )}
                   >
-                    {w.total_pnl_sol != null ? formatSOL(w.total_pnl_sol) : "—"}
+                    {w.source_pnl_sol != null ? (
+                      formatSOL(w.source_pnl_sol)
+                    ) : (
+                      <span className="text-xs text-[var(--text-muted)]">
+                        UNKNOWN
+                      </span>
+                    )}
                   </td>
                   <td className="px-4 py-3">
-                    {w.win_rate != null ? formatPct(w.win_rate) : "—"}
+                    {w.source_win_rate != null ? (
+                      formatPct(w.source_win_rate)
+                    ) : (
+                      <span className="text-xs text-[var(--text-muted)]">
+                        UNKNOWN
+                      </span>
+                    )}
                   </td>
                   <td className="px-4 py-3">{w.total_transactions}</td>
                   <td className="px-4 py-3">
-                    <span
-                      className={cn(
-                        "rounded-full px-2 py-1 text-xs font-medium",
-                        statusStyle(w.status)
-                      )}
-                    >
-                      {w.status}
-                    </span>
+                    <StateChip value={w.states.tracking} />
+                  </td>
+                  <td className="px-4 py-3">
+                    <StateChip value={w.states.ingestion} />
+                    {w.states.last_error && (
+                      <div
+                        className="mt-1 max-w-[12rem] truncate text-[10px] text-[var(--accent-red)]"
+                        title={w.states.last_error}
+                      >
+                        {w.states.last_error}
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3">
+                    <StateChip value={w.states.analysis} />
+                  </td>
+                  <td className="px-4 py-3">
+                    <StateChip value={w.states.monitoring} />
+                  </td>
+                  <td className="px-4 py-3">
+                    <StateChip value={w.states.data_quality} />
+                    {w.states.settled_trades != null && (
+                      <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                        {w.states.settled_trades} settled
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3">
+                    {(() => {
+                      const e = eligibilityByAddress.get(w.address);
+                      if (!e)
+                        return (
+                          <span className="text-[10px] text-[var(--text-muted)]">
+                            UNKNOWN
+                          </span>
+                        );
+                      return (
+                        <div>
+                          <span
+                            className={cn(
+                              "rounded px-1.5 py-0.5 text-[10px] font-medium",
+                              e.eligible
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-amber-500/15 text-amber-300"
+                            )}
+                            title={
+                              e.eligible
+                                ? "Every eligibility check passed."
+                                : e.reasons.join(", ")
+                            }
+                          >
+                            {e.eligible ? "ELIGIBLE" : "EXCLUDED"}
+                          </span>
+                          {!e.eligible && (
+                            <div className="mt-1 max-w-[14rem] text-[10px] text-[var(--text-muted)]">
+                              {e.reason}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex justify-end gap-2">
@@ -349,16 +547,48 @@ export default function WalletsPage() {
                         onClick={() => {
                           if (
                             confirm(
-                              `Remove ${shortenAddress(w.address)} from tracking?`
+                              `Stop tracking ${shortenAddress(w.address)}?\n\n` +
+                                `Its ${w.states.settled_trades ?? 0} settled ` +
+                                `trade(s) are KEPT for research. This is ` +
+                                `reversible — re-adding the wallet restores it.`
                             )
                           ) {
-                            act(w.id, () => removeWallet(w.id), "Wallet removed");
+                            act(
+                              w.id,
+                              () => removeWallet(w.id, false),
+                              "Removed from tracking; history kept."
+                            );
                           }
                         }}
                         disabled={busyId === w.id}
-                        className="rounded border border-[var(--border-color)] px-2 py-1 text-xs text-[var(--accent-red)] hover:border-[var(--accent-red)] disabled:opacity-40"
+                        className="rounded border border-[var(--border-color)] px-2 py-1 text-xs text-[var(--accent-yellow)] hover:border-[var(--accent-yellow)] disabled:opacity-40"
+                        title="Stop watching this wallet. Historical trades and research data are retained."
                       >
-                        Remove
+                        Untrack
+                      </button>
+                      <button
+                        onClick={() => {
+                          if (
+                            confirm(
+                              `PERMANENTLY DELETE ${shortenAddress(w.address)}?\n\n` +
+                                `This erases the wallet and every record ` +
+                                `referencing it, including ` +
+                                `${w.states.settled_trades ?? 0} settled trade(s) ` +
+                                `used by research.\n\nThis CANNOT be undone.`
+                            )
+                          ) {
+                            act(
+                              w.id,
+                              () => removeWallet(w.id, true),
+                              "Wallet and all its data deleted."
+                            );
+                          }
+                        }}
+                        disabled={busyId === w.id}
+                        className="rounded border border-[var(--accent-red)]/40 px-2 py-1 text-xs text-[var(--accent-red)] hover:bg-[var(--accent-red)]/10 disabled:opacity-40"
+                        title="Irreversibly delete the wallet and all of its data, including research history."
+                      >
+                        Delete data
                       </button>
                     </div>
                   </td>
@@ -367,6 +597,7 @@ export default function WalletsPage() {
             </tbody>
           </table>
         </div>
+        </>
       )}
 
       <AddWalletModal

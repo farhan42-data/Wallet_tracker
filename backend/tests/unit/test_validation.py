@@ -270,7 +270,10 @@ class TestWalletHoldoutHonesty:
         from app.services.validation import runner
 
         src = inspect.getsource(runner._run_wallet_holdout)
-        assert "is_real_wallet_address" in src
+        # Provenance is now the authority rather than address shape alone:
+        # an explicitly-marked fixture is excluded even when its address is
+        # structurally valid (G1 §4).
+        assert "counts_as_evidence" in src
         assert "excluded_synthetic_wallets" in src
 
     def test_single_wallet_yields_no_rotations(self):

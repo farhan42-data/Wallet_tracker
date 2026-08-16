@@ -36,8 +36,26 @@ logger = get_logger(__name__)
 _running: Dict[str, str] = {}
 
 
+# Cancellation requests. A job checks this between units of work so a
+# wallet being removed cannot keep ingesting into a deleted registry entry.
+_cancelled: set = set()
+
+
 def job_status(key: str) -> Optional[str]:
     return _running.get(key)
+
+
+def request_cancel(key: str) -> None:
+    """Ask a running job to stop at its next checkpoint."""
+    _cancelled.add(key)
+
+
+def is_cancelled(key: str) -> bool:
+    return key in _cancelled
+
+
+def clear_cancel(key: str) -> None:
+    _cancelled.discard(key)
 
 
 async def _log(db: AsyncSession, event_type: str, message: str,

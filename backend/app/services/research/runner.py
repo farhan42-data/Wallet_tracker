@@ -32,6 +32,8 @@ from app.services.validation.splits import (
     SplitConfig, build_walk_forward_folds, is_real_wallet_address,
     Observation as SplitObservation,
 )
+from app.services.research.cohort import freeze_cohort, load_cohort_wallets
+from app.services.wallets.provenance import counts_as_evidence
 from app.services.research.analysis import (
     bucket_analysis, mutual_information, spearman, tail_profile,
 )
@@ -167,26 +169,26 @@ async def run_research(db: AsyncSession, rc: ResearchConfig) -> dict:
     started = datetime.now(timezone.utc)
     prod_before = production_fingerprint()
 
-    # ── Load real wallets only ──────────────────────────────────────
-    wallets = (await db.execute(
-        select(TrackedWallet).where(
-            TrackedWallet.address.in_(rc.wallet_addresses)
-        ) if rc.wallet_addresses else select(TrackedWallet)
-    )).scalars().all()
-
-    real = [w for w in wallets if is_real_wallet_address(w.address)]
+    # ── Frozen cohort (G2 §6) ───────────────────────────────────────
+    # The population is decided once by the authoritative eligibility
+    # service and frozen, so a wallet added or re-ingested mid-experiment
+    # cannot change the result.
+    cohort = await freeze_cohort(db, addresses=rc.wallet_addresses or None)
+    real = await load_cohort_wallets(db, cohort)
     synthetic = sorted(
-        w.address for w in wallets if not is_real_wallet_address(w.address)
+        e["wallet_address"] for e in cohort.excluded
+        if e["reason"] == "TEST_FIXTURE"
     )
     if not real:
         return {
             "experiment_id": str(experiment_id),
             "status": INSUFFICIENT,
             "reason": (
-                "No real tracked wallets. Seeded test fixtures are excluded "
-                "from research because their trades are not evidence."
+                "No wallet is eligible for research. Every candidate and its "
+                "exclusion reason is listed in the cohort manifest."
             ),
             "excluded_synthetic_wallets": synthetic,
+            "cohort": cohort.as_dict(),
             "config": rc.as_dict(),
         }
 
@@ -395,6 +397,7 @@ async def run_research(db: AsyncSession, rc: ResearchConfig) -> dict:
         "started_at": started.isoformat(),
         "finished_at": datetime.now(timezone.utc).isoformat(),
         "config": rc.as_dict(),
+        "cohort": cohort.as_dict(),
         "dataset": {
             "observations": len(observations),
             "wallets": sorted(w.address for w in real),

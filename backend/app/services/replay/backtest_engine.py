@@ -39,6 +39,7 @@ from app.services.replay.portfolio_simulator import (
     PortfolioSimulator, PortfolioLimits,
 )
 from app.services.intelligence.snapshot import build_snapshot, load_wallet_trades
+from app.services.wallets.provenance import counts_as_evidence
 
 logger = get_logger(__name__)
 
@@ -468,6 +469,19 @@ async def run_backtest(
             TrackedWallet.address.in_(run.wallet_addresses)
         )
     )).scalars().all()
+
+    # A backtest may legitimately replay a wallet that is no longer
+    # tracked, but it must never silently include a seeded fixture — those
+    # trades are not evidence (G2 §1).
+    excluded = [
+        w.address for w in wallets
+        if not counts_as_evidence(w.address, getattr(w, "wallet_type", None))
+    ]
+    if excluded:
+        raise ValueError(
+            f"Refusing to backtest non-evidence wallet(s): {excluded}. "
+            f"These addresses are seeded fixtures, not real Solana wallets."
+        )
 
     if not wallets:
         raise ValueError(

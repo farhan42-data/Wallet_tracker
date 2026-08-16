@@ -18,6 +18,16 @@ from app.models.wallet import TrackedWallet, WalletProfile, WalletMetrics, Walle
 from app.models.transaction import WalletTrade
 from app.services.worker import jobs
 from app.services.runtime.manager import runtime_manager
+from app.services.wallets.lifecycle import (
+    find_non_evidence_wallets, find_orphaned_wallets, purge_wallet_data,
+    remove_from_tracking,
+)
+from app.services.wallets.provenance import (
+    NON_EVIDENCE_TYPES, REAL, effective_type, validate_new_address,
+)
+from app.services.wallets.status import (
+    QUALIFYING_TIERS, WalletStates, derive_states,
+)
 
 router = APIRouter()
 
@@ -41,9 +51,14 @@ class WalletResponse(BaseModel):
     is_active: bool
     history_ingested: bool
     total_transactions: int
-    skill_score: Optional[float]
-    win_rate: Optional[float]
-    total_pnl_sol: Optional[float]
+    # Metrics describe the SOURCE wallet's own history, not our copy of
+    # it. The names say so, because a bare "P&L" on this screen was being
+    # read as our own (§6).
+    source_skill_score: Optional[float]
+    source_win_rate: Optional[float]
+    source_pnl_sol: Optional[float]
+    # The six independent states (§5).
+    states: dict
     created_at: str
 
 
@@ -59,6 +74,8 @@ class WalletDetailResponse(BaseModel):
 class WalletListResponse(BaseModel):
     wallets: List[WalletResponse]
     total: int
+    counts: dict = Field(default_factory=dict)
+    note: Optional[str] = None
 
 
 class UpdateStatusRequest(BaseModel):
@@ -68,7 +85,9 @@ class UpdateStatusRequest(BaseModel):
 # ── Helpers ─────────────────────────────────────────────────────────
 
 
-def _wallet_to_response(w: TrackedWallet) -> WalletResponse:
+def _wallet_to_response(
+    w: TrackedWallet, states: Optional[WalletStates] = None
+) -> WalletResponse:
     """Map a TrackedWallet ORM object to the API response."""
     metrics = w.metrics
     return WalletResponse(
@@ -79,11 +98,67 @@ def _wallet_to_response(w: TrackedWallet) -> WalletResponse:
         is_active=w.is_active,
         history_ingested=w.history_ingested,
         total_transactions=w.total_transactions,
-        skill_score=metrics.skill_score if metrics else None,
-        win_rate=metrics.win_rate if metrics else None,
-        total_pnl_sol=metrics.total_pnl_sol if metrics else None,
+        # A metrics row exists from the moment a wallet is created, with
+        # total_pnl_sol defaulting to 0.0. Reporting that as a P&L of zero
+        # asserts a measurement that was never made, so metrics derived
+        # from no trades are returned as null (§7).
+        source_skill_score=(
+            metrics.skill_score if (metrics and metrics.total_trades) else None
+        ),
+        source_win_rate=(
+            metrics.win_rate if (metrics and metrics.total_trades) else None
+        ),
+        source_pnl_sol=(
+            metrics.total_pnl_sol if (metrics and metrics.total_trades) else None
+        ),
+        states=(states.as_dict() if states else {}),
         created_at=w.created_at.isoformat() if w.created_at else datetime.now(timezone.utc).isoformat(),
     )
+
+
+async def _settled_counts(db: AsyncSession, wallet_ids) -> dict:
+    """Settled (closed) trades per wallet — the basis of the quality tier."""
+    if not wallet_ids:
+        return {}
+    rows = (await db.execute(
+        select(WalletTrade.wallet_id, func.count())
+        .where(
+            WalletTrade.wallet_id.in_(list(wallet_ids)),
+            WalletTrade.exit_time.isnot(None),
+        )
+        .group_by(WalletTrade.wallet_id)
+    )).all()
+    return {wid: n for wid, n in rows}
+
+
+def _live_subscriptions() -> tuple:
+    """(subscribed_addresses, listener_available) — the real state.
+
+    Monitoring is reported from what the listener actually holds, so the
+    database intending MONITORING while nothing is subscribed shows up
+    rather than being papered over.
+    """
+    listener = getattr(runtime_manager, "listener", None)
+    if listener is None:
+        return set(), False
+    return set(getattr(listener, "subscribed_wallets", []) or []), True
+
+
+async def _states_for(
+    db: AsyncSession, wallets: List[TrackedWallet]
+) -> dict:
+    counts = await _settled_counts(db, [w.id for w in wallets])
+    subs, available = _live_subscriptions()
+    return {
+        w.id: derive_states(
+            w,
+            settled_trades=counts.get(w.id, 0) if w.history_ingested or w.total_transactions else None,
+            subscribed_addresses=subs,
+            listener_available=available,
+            job_status=jobs.job_status(f"wallet:{w.id}"),
+        )
+        for w in wallets
+    }
 
 
 # ── Endpoints ───────────────────────────────────────────────────────
@@ -92,43 +167,82 @@ def _wallet_to_response(w: TrackedWallet) -> WalletResponse:
 @router.get("", response_model=WalletListResponse)
 async def list_tracked_wallets(
     status: Optional[str] = Query(None, description="Filter by status"),
-    limit: int = Query(20, ge=1, le=100),
+    provenance: Optional[str] = Query(
+        None, description="REAL | FIXTURE | SYNTHETIC | DEMO"
+    ),
+    include_removed: bool = Query(
+        False, description="Include wallets removed from tracking"
+    ),
+    limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
-    """List all tracked wallets for the user."""
-    query = (
-        select(TrackedWallet)
-        .options(selectinload(TrackedWallet.metrics))
-        .where(TrackedWallet.user_id == DEFAULT_USER_ID)
-        .order_by(TrackedWallet.created_at.desc())
-    )
+    """List tracked wallets.
+
+    Removed wallets are EXCLUDED by default. They were previously
+    returned regardless of `is_active`, so a wallet that had been removed
+    stayed on screen and looked as though deletion had failed (§3).
+    """
+    base = [TrackedWallet.user_id == DEFAULT_USER_ID]
+    if not include_removed:
+        base.append(TrackedWallet.is_active == True)  # noqa: E712
 
     if status:
         try:
-            ws = WalletStatus(status)
-            query = query.where(TrackedWallet.status == ws)
+            base.append(TrackedWallet.status == WalletStatus(status))
         except ValueError:
             raise HTTPException(400, f"Invalid status: {status}")
 
-    # Total count
-    count_q = (
-        select(func.count())
-        .select_from(TrackedWallet)
-        .where(TrackedWallet.user_id == DEFAULT_USER_ID)
+    query = (
+        select(TrackedWallet)
+        .options(selectinload(TrackedWallet.metrics))
+        .where(*base)
+        .order_by(TrackedWallet.created_at.desc())
     )
-    if status:
-        count_q = count_q.where(TrackedWallet.status == WalletStatus(status))
-    total = (await db.execute(count_q)).scalar() or 0
 
-    # Paginated results
-    query = query.offset(offset).limit(limit)
-    result = await db.execute(query)
-    wallets = result.scalars().all()
+    total = (await db.execute(
+        select(func.count()).select_from(TrackedWallet).where(*base)
+    )).scalar() or 0
+
+    wallets = list((await db.execute(
+        query.offset(offset).limit(limit)
+    )).scalars().all())
+
+    # Provenance filter is applied in Python so the structural rule stays
+    # in one place rather than being duplicated as SQL.
+    if provenance:
+        wallets = [
+            w for w in wallets
+            if effective_type(w.address, w.wallet_type) == provenance.upper()
+        ]
+
+    states = await _states_for(db, wallets)
+    responses = [_wallet_to_response(w, states.get(w.id)) for w in wallets]
+
+    real = [r for r in responses if r.states.get("provenance") == REAL]
+    qualified = [
+        r for r in real if r.states.get("data_quality") in QUALIFYING_TIERS
+    ]
+    tiers: dict = {}
+    for r in real:
+        t = r.states.get("data_quality", "UNKNOWN")
+        tiers[t] = tiers.get(t, 0) + 1
 
     return WalletListResponse(
-        wallets=[_wallet_to_response(w) for w in wallets],
+        wallets=responses,
         total=total,
+        counts={
+            "returned": len(responses),
+            "real_wallets": len(real),
+            "non_evidence_wallets": len(responses) - len(real),
+            "qualified_wallets": len(qualified),
+            "tiers": tiers,
+        },
+        note=(
+            "Counts exclude wallets whose provenance is not REAL. Quality "
+            "tiers describe how much settled history exists, not how "
+            "profitable a wallet is."
+        ),
     )
 
 
@@ -142,19 +256,31 @@ async def add_tracked_wallet(
     Validates the address, creates the wallet record,
     and sets status to INGESTING for historical data pull.
     """
-    address = req.address.strip()
-    if len(address) < 32 or len(address) > 44:
-        raise HTTPException(400, "Invalid Solana address format")
+    address = (req.address or "").strip()
 
-    # Check for duplicate
-    existing = await db.execute(
+    # Structural validation with a usable error, not "invalid format".
+    ok, error = validate_new_address(address)
+    if not ok:
+        raise HTTPException(400, error)
+
+    # A previously-removed wallet is reactivated rather than duplicated.
+    existing = (await db.execute(
         select(TrackedWallet).where(
             TrackedWallet.user_id == DEFAULT_USER_ID,
             TrackedWallet.address == address,
         )
-    )
-    if existing.scalar_one_or_none():
-        raise HTTPException(409, f"Wallet {address} is already being tracked")
+    )).scalar_one_or_none()
+    if existing is not None:
+        if existing.is_active:
+            raise HTTPException(
+                409, f"Wallet {address} is already being tracked"
+            )
+        existing.is_active = True
+        existing.status = WalletStatus.INGESTING
+        existing.last_ingestion_error = None
+        await db.flush()
+        states = await _states_for(db, [existing])
+        return _wallet_to_response(existing, states.get(existing.id))
 
     # Ensure default user exists
     from app.models.user import User
@@ -177,6 +303,9 @@ async def add_tracked_wallet(
         is_active=True,
         history_ingested=False,
         total_transactions=0,
+        # Classified structurally at creation so provenance is never
+        # inferred from a label later.
+        wallet_type=effective_type(address, None),
     )
     db.add(wallet)
     await db.flush()
@@ -187,7 +316,8 @@ async def add_tracked_wallet(
     db.add(metrics)
     await db.flush()
 
-    return _wallet_to_response(wallet)
+    states = await _states_for(db, [wallet])
+    return _wallet_to_response(wallet, states.get(wallet.id))
 
 
 @router.get("/{wallet_id}", response_model=WalletDetailResponse)
@@ -286,8 +416,9 @@ async def get_wallet_detail(
         survivorship = dna.get("survivorship")
         analysis_note = dna.get("analysis_note")
 
+    _st = await _states_for(db, [wallet])
     return WalletDetailResponse(
-        wallet=_wallet_to_response(wallet),
+        wallet=_wallet_to_response(wallet, _st.get(wallet.id)),
         metrics=metrics_dict,
         profile=profile_dict,
         recent_trades=recent_trades,
@@ -421,29 +552,190 @@ async def update_wallet_status(
     }
 
 
-@router.delete("/{wallet_id}")
-async def remove_wallet(
-    wallet_id: str,
-    db: AsyncSession = Depends(get_db),
-):
-    """Remove a tracked wallet (soft delete — sets is_active=False)."""
+async def _load_wallet(db: AsyncSession, wallet_id: str) -> TrackedWallet:
     try:
         wid = uuid.UUID(wallet_id)
     except ValueError:
         raise HTTPException(400, "Invalid wallet ID format")
-
-    result = await db.execute(
+    wallet = (await db.execute(
         select(TrackedWallet).where(
             TrackedWallet.id == wid,
             TrackedWallet.user_id == DEFAULT_USER_ID,
         )
-    )
-    wallet = result.scalar_one_or_none()
+    )).scalar_one_or_none()
+    if not wallet:
+        raise HTTPException(404, "Wallet not found")
+    return wallet
+
+
+@router.delete("/{wallet_id}")
+async def remove_wallet(
+    wallet_id: str,
+    purge: bool = Query(
+        False,
+        description=(
+            "False: stop tracking, KEEP historical trades and research "
+            "data. True: irreversibly delete the wallet and every record "
+            "referencing it."
+        ),
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove a wallet from tracking, or purge it entirely.
+
+    The default retains history: removing a wallet from the active
+    registry should not destroy the research evidence it produced. A purge
+    is a separate, explicit choice because every foreign key onto
+    tracked_wallets cascades.
+    """
+    wallet = await _load_wallet(db, wallet_id)
+
+    if purge:
+        result = await purge_wallet_data(db, wallet)
+    else:
+        result = await remove_from_tracking(db, wallet)
+
+    if not result.ok:
+        # A failed unsubscribe must not report success — the wallet would
+        # vanish from the UI while still feeding the pipeline.
+        raise HTTPException(
+            409,
+            {
+                "message": "Wallet was NOT removed.",
+                "reason": (
+                    result.warnings[0] if result.warnings
+                    else "The live subscription could not be confirmed closed."
+                ),
+                "steps": result.steps,
+            },
+        )
+
+    return {
+        "message": (
+            "Wallet data purged." if purge
+            else "Wallet removed from tracking; history retained."
+        ),
+        **result.as_dict(),
+    }
+
+
+@router.get("/maintenance/non-evidence")
+async def list_non_evidence_wallets(db: AsyncSession = Depends(get_db)):
+    """Tracked wallets whose provenance is not REAL (§4)."""
+    wallets = await find_non_evidence_wallets(db)
+    return {
+        "wallets": [
+            {
+                "id": str(w.id),
+                "address": w.address,
+                "label": w.label,
+                "provenance": effective_type(w.address, w.wallet_type),
+                "is_active": w.is_active,
+                "status": getattr(w.status, "value", w.status),
+                "total_transactions": w.total_transactions,
+                "owned_by_this_user": str(w.user_id) == str(DEFAULT_USER_ID),
+            }
+            for w in wallets
+        ],
+        "total": len(wallets),
+        "note": (
+            "Classified structurally: a Solana public key is base58 and "
+            "decodes to exactly 32 bytes. These addresses cannot be keys, "
+            "so their trades are not evidence and are excluded from every "
+            "research and analytics population."
+        ),
+    }
+
+
+@router.get("/maintenance/orphans")
+async def list_orphaned_wallets(db: AsyncSession = Depends(get_db)):
+    """Registry rows owned by another user id (§3, §4).
+
+    Invisible to every user-scoped endpoint, so they cannot be removed
+    from the UI — yet still able to hold a live subscription and still
+    visible to services that query the table without a user filter.
+    """
+    wallets = await find_orphaned_wallets(db, DEFAULT_USER_ID)
+    subs, listener_up = _live_subscriptions()
+    return {
+        "wallets": [
+            {
+                "id": str(w.id),
+                "address": w.address,
+                "owner_user_id": str(w.user_id),
+                "provenance": effective_type(w.address, w.wallet_type),
+                "is_active": w.is_active,
+                "status": getattr(w.status, "value", w.status),
+                "holds_live_subscription": (
+                    w.address in subs if listener_up else None
+                ),
+            }
+            for w in wallets
+        ],
+        "total": len(wallets),
+        "note": (
+            "These rows are unreachable by the user-scoped wallet API. "
+            "Remove them through the maintenance endpoints."
+        ),
+    }
+
+
+@router.delete("/maintenance/orphans/{wallet_id}")
+async def remove_orphan(
+    wallet_id: str,
+    purge: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove a registry row regardless of which user owns it."""
+    try:
+        wid = uuid.UUID(wallet_id)
+    except ValueError:
+        raise HTTPException(400, "Invalid wallet ID format")
+    wallet = (await db.execute(
+        select(TrackedWallet).where(TrackedWallet.id == wid)
+    )).scalar_one_or_none()
     if not wallet:
         raise HTTPException(404, "Wallet not found")
 
-    wallet.is_active = False
-    wallet.status = WalletStatus.DISABLED
-    await db.flush()
+    result = (
+        await purge_wallet_data(db, wallet) if purge
+        else await remove_from_tracking(db, wallet)
+    )
+    if not result.ok:
+        raise HTTPException(409, {
+            "message": "Wallet was NOT removed.",
+            "steps": result.steps,
+        })
+    return result.as_dict()
 
-    return {"message": "Wallet removed", "wallet_id": str(wid)}
+
+@router.post("/maintenance/non-evidence/remove")
+async def remove_non_evidence_wallets(
+    purge: bool = Query(False, description="Also delete their data"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove every non-REAL wallet from tracking (§4)."""
+    wallets = await find_non_evidence_wallets(db)
+    results = []
+    for w in wallets:
+        if not w.is_active and not purge:
+            results.append({
+                "address": w.address, "operation": "SKIPPED",
+                "ok": True, "steps": [{
+                    "step": "inspect", "status": "ALREADY_REMOVED", "detail": "",
+                }],
+            })
+            continue
+        r = (
+            await purge_wallet_data(db, w) if purge
+            else await remove_from_tracking(db, w)
+        )
+        results.append(r.as_dict())
+
+    failed = [r for r in results if not r["ok"]]
+    return {
+        "processed": len(results),
+        "succeeded": len(results) - len(failed),
+        "failed": len(failed),
+        "results": results,
+    }

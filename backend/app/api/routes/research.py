@@ -18,7 +18,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.models.wallet import ResearchExperiment
+from app.services.research.cohort import freeze_cohort
 from app.services.research.config import RESEARCH_VERSION
+from app.services.wallets.eligibility import (
+    MIN_SETTLED_TRADES, evaluate_population, summarise,
+)
 from app.services.research.runner import ResearchConfig, run_research
 
 router = APIRouter()
@@ -38,6 +42,40 @@ class ResearchRequest(BaseModel):
     seed: int = 20260816
     span_start: Optional[datetime] = None
     span_end: Optional[datetime] = None
+
+
+@router.get("/population")
+async def get_research_population(
+    min_settled_trades: int = Query(MIN_SETTLED_TRADES, ge=1),
+    db: AsyncSession = Depends(get_db),
+):
+    """The current research population, with every exclusion explained.
+
+    This is the authoritative view: the same eligibility service every
+    experiment uses. Nothing here is a fabricated zero — a value that has
+    not been measured is null or UNKNOWN.
+    """
+    decisions = await evaluate_population(
+        db, min_settled_trades=min_settled_trades
+    )
+    return {
+        "wallets": [d.as_dict() for d in decisions],
+        "summary": summarise(decisions),
+        "note": (
+            "Eligibility is decided by one service shared by every research "
+            "subsystem. A wallet is never silently included or excluded."
+        ),
+    }
+
+
+@router.get("/population/preview-cohort")
+async def preview_cohort(
+    min_settled_trades: int = Query(MIN_SETTLED_TRADES, ge=1),
+    db: AsyncSession = Depends(get_db),
+):
+    """Freeze a cohort without running an experiment, to inspect it."""
+    cohort = await freeze_cohort(db, min_settled_trades=min_settled_trades)
+    return cohort.as_dict()
 
 
 @router.post("/run")
