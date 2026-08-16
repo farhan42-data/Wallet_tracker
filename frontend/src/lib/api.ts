@@ -568,3 +568,41 @@ export const getAnalyticsWallets = () =>
   fetchAPI<Maybe<{ wallets: Record<string, unknown>[]; count: number }>>(
     "/api/analytics/wallets"
   );
+
+// ── Scientific validation (Phase E) ─────────────────────────────────
+// Walk-forward out-of-sample validation with purge, embargo and wallet
+// holdout. Every field here can be null: an inadequate sample returns
+// INSUFFICIENT_SAMPLE rather than a made-up number.
+
+export interface ValidationSummary {
+  id: string;
+  name: string;
+  created_at?: string | null;
+  /** The list endpoint returns the verdict as a plain string. */
+  verdict?: string | null;
+  conclusion?: string | null;
+  strategy_version?: string | null;
+}
+
+export const getValidations = () =>
+  fetchAPI<{ experiments: ValidationSummary[]; total: number }>(
+    "/api/validation"
+  );
+
+export const getValidation = (id: string) =>
+  fetchAPI<any>(`/api/validation/${id}`);
+
+export const getValidationFolds = (id: string) =>
+  fetchAPI<any>(`/api/validation/${id}/folds`);
+
+export const getValidationTails = (id: string) =>
+  fetchAPI<any>(`/api/validation/${id}/tails`);
+
+export const getValidationComparison = (id: string) =>
+  fetchAPI<any>(`/api/validation/${id}/comparison`);
+
+export const runWalkForward = (body: Record<string, unknown>) =>
+  fetchAPI<any>("/api/validation/walk-forward", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
