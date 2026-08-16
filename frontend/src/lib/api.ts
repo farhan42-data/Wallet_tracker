@@ -609,3 +609,34 @@ export const runWalkForward = (body: Record<string, unknown>) =>
 
 export const getValidationHoldout = (id: string) =>
   fetchAPI<any>(`/api/validation/${id}/holdout`);
+
+// ── Phase F tail research ───────────────────────────────────────────
+export const getResearchRuns = () =>
+  fetchAPI<{ experiments: any[]; total: number }>("/api/research");
+
+export const getResearchRun = (id: string) =>
+  fetchAPI<any>(`/api/research/${id}`);
+
+export const getResearchFeatures = (id: string) =>
+  fetchAPI<any>(`/api/research/${id}/features`);
+
+export const getResearchTails = (id: string) =>
+  fetchAPI<any>(`/api/research/${id}/tails`);
+
+export const getResearchFilterFailures = (id: string) =>
+  fetchAPI<any>(`/api/research/${id}/filter-failures`);
+
+export const getResearchArchetypes = (id: string) =>
+  fetchAPI<any>(`/api/research/${id}/wallet-archetypes`);
+
+export const getResearchModels = (id: string) =>
+  fetchAPI<any>(`/api/research/${id}/models`);
+
+export const getResearchReport = (id: string) =>
+  fetchAPI<any>(`/api/research/${id}/report`);
+
+export const runResearch = (body: Record<string, unknown>) =>
+  fetchAPI<any>("/api/research/run", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });

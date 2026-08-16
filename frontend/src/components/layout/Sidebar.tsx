@@ -41,6 +41,11 @@ const navigation = [
     icon: "📉",
   },
   {
+    name: "Tail Research",
+    href: "/research/tail",
+    icon: "🧬",
+  },
+  {
     name: "Validation",
     href: "/validation",
     icon: "🧪",

@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.core.logging import setup_logging, get_logger
 from app.api.routes import (
     health, wallets, trading, backtests, portfolio, activity, analytics,
+    research,
     validation,
 )
 from app.services.runtime.manager import runtime_manager
@@ -71,3 +72,4 @@ app.include_router(portfolio.router, prefix="/api/portfolio", tags=["portfolio"]
 app.include_router(activity.router, prefix="/api/activity", tags=["activity"])
 app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"])
 app.include_router(validation.router, prefix="/api/validation", tags=["validation"])
+app.include_router(research.router, prefix="/api/research", tags=["research"])
