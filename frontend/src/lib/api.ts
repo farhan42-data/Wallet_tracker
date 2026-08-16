@@ -457,3 +457,114 @@ export interface ActivitySummary {
 
 export const getActivitySummary = () =>
   fetchAPI<ActivitySummary>("/api/activity/summary");
+
+// ── Analytics (Phase D) ─────────────────────────────────────────────
+
+export interface Unavailable {
+  data_available: false;
+  unavailable_reason: string;
+}
+export type Maybe<T> = (T & { data_available: true }) | Unavailable;
+
+export interface PerfBlock {
+  data_available: true;
+  source: string;
+  backtest_id?: string;
+  engine?: string | null;
+  initial_capital_sol: number | null;
+  final_capital_sol?: number | null;
+  equity_sol?: number | null;
+  realized_pnl_sol: number | null;
+  unrealized_pnl_sol: number | null;
+  unrealized_available: boolean;
+  unrealized_note: string | null;
+  return_pct: number | null;
+  win_rate: number | null;
+  profit_factor: number | null;
+  expectancy_pct: number | null;
+  max_drawdown_pct: number | null;
+  total_fees_sol: number | null;
+  closed_trades?: number | null;
+  open_trades?: number | null;
+  funded_positions?: number | null;
+  copied_trades?: number | null;
+  skipped_trades?: number | null;
+  total_source_trades?: number | null;
+  avg_slippage_bps?: number | null;
+  avg_execution_drag_pct?: number | null;
+  data_quality_score?: number | null;
+  equity_curve?: { timestamp: string; equity_sol: number; drawdown_pct: number }[];
+  sample_warning?: string | null;
+}
+
+export const getAnalyticsOverview = () =>
+  fetchAPI<{ paper: Maybe<PerfBlock>; backtest: Maybe<PerfBlock>; generated_at: string }>(
+    "/api/analytics/overview"
+  );
+
+export interface AttributionStep {
+  step: string;
+  label: string;
+  return_pct: number | null;
+  pnl_sol: number | null;
+  note: string;
+  is_theoretical: boolean;
+}
+export const getAnalyticsAttribution = () =>
+  fetchAPI<Maybe<{
+    steps: AttributionStep[];
+    final_executable_return_pct: number | null;
+    engine: string | null;
+    methodology: string;
+    scenarios: Record<string, { return_pct: number | null; fees_sol: number | null }>;
+  }>>("/api/analytics/attribution");
+
+export const getAnalyticsFilter = () =>
+  fetchAPI<Maybe<{
+    verdict: "FILTER_HELPED" | "FILTER_HURT" | "NEUTRAL" | "UNKNOWN";
+    benefit_pct: number | null;
+    comparison: Record<string, Record<string, number | null>>;
+    skip_value: Record<string, unknown> | null;
+    identical_rules_note: string;
+    warning: string;
+  }>>("/api/analytics/filter");
+
+export const getAnalyticsTail = () =>
+  fetchAPI<Maybe<{
+    settled_trades: number;
+    largest_winner_sol: number;
+    largest_loser_sol: number;
+    mean_return_pct: number | null;
+    median_return_pct: number | null;
+    top_1pct_contribution: number | null;
+    top_5pct_contribution: number | null;
+    top_10pct_contribution: number | null;
+    concentration_note: string;
+    sample_warning: string | null;
+  }>>("/api/analytics/tail");
+
+export const getAnalyticsDecisions = () =>
+  fetchAPI<Maybe<{
+    total_decisions: number;
+    by_decision: Record<string, {
+      count: number; percentage: number | null; settled_trades: number;
+      realized_pnl_sol: number | null; avg_return_pct: number | null;
+      win_rate: number | null; note: string | null;
+    }>;
+  }>>("/api/analytics/decisions");
+
+export const getAnalyticsLatency = () =>
+  fetchAPI<{
+    data_available: boolean;
+    stages: {
+      stage: string; observations: number; p50: number | null; p95: number | null;
+      p99: number | null; mean: number | null; max: number | null;
+      data_available: boolean; unavailable_reason?: string;
+    }[];
+    note: string;
+  }>("/api/analytics/latency");
+
+export const getAnalyticsWallets = () =>
+  fetchAPI<Maybe<{ wallets: Record<string, unknown>[]; count: number }>>(
+    "/api/analytics/wallets"
+  );

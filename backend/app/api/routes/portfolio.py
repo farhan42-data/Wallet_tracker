@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone, timedelta
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -122,19 +122,21 @@ async def get_portfolio_snapshots(
     }
 
 
-@router.get("/performance")
+@router.get("/performance", deprecated=True)
 async def get_performance_attribution():
-    """Performance attribution — source edge vs execution drag vs decision effect."""
-    # TODO: Calculate from actual trade data
-    return {
-        "source_edge": 0.0,
-        "execution_drag": 0.0,
-        "latency_drag": 0.0,
-        "fee_drag": 0.0,
-        "slippage_drag": 0.0,
-        "decision_effect": 0.0,
-        "net_performance": 0.0,
-    }
+    """REMOVED — this returned fabricated zeros.
+
+    It reported source_edge/execution_drag/latency_drag/fee_drag as 0.0
+    regardless of the data, which is exactly the "turn UNKNOWN into zero"
+    failure the project forbids. Real attribution, computed from persisted
+    ledger results, now lives at GET /api/analytics/attribution.
+    """
+    raise HTTPException(
+        410,
+        "This endpoint returned fabricated zero values and has been removed. "
+        "Use GET /api/analytics/attribution, which computes attribution from "
+        "persisted PortfolioSimulator results.",
+    )
 
 
 @router.get("/risk")
@@ -150,11 +152,19 @@ async def get_risk_overview(
         .where(RiskEvent.created_at >= today_start)
     )).scalar() or 0
 
+    # Exposure requires a valued portfolio. Without an execution wallet or
+    # marks, these are UNKNOWN — reporting 0.0% would imply "no risk", which
+    # is the most dangerous possible fabrication.
     return {
-        "total_exposure_pct": 0.0,
-        "max_position_pct": 0.0,
-        "daily_loss_pct": 0.0,
-        "positions_at_risk": 0,
+        "total_exposure_pct": None,
+        "max_position_pct": None,
+        "daily_loss_pct": None,
+        "positions_at_risk": None,
+        "exposure_available": False,
+        "unavailable_reason": (
+            "Exposure cannot be computed: no execution wallet is connected "
+            "and open positions have no reliable mark price."
+        ),
         "risk_events_today": risk_events_today,
         "limits": {
             "max_position_pct": settings.MAX_POSITION_PCT,
