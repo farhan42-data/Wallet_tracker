@@ -11,6 +11,7 @@ from app.models.wallet import TrackedWallet, WalletProfile, WalletMetrics
 from app.models.transaction import WalletTransaction, WalletTrade
 from app.models.token import Token, TokenMarketSnapshot
 from app.models.decision import Signal, Decision, RiskEvent
+from app.models.trace import PipelineTrace
 from app.models.position import (
     SourceWalletPosition,
     UserPosition,
@@ -40,6 +41,7 @@ __all__ = [
     "Signal",
     "Decision",
     "RiskEvent",
+    "PipelineTrace",
     "SourceWalletPosition",
     "UserPosition",
     "PositionEvent",

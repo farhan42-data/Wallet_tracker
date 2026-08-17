@@ -525,7 +525,88 @@ async def decision_analytics(db: AsyncSession) -> dict:
 
 
 async def latency_analytics(db: AsyncSession) -> dict:
-    """Real measured latency (§11). Never configured/assumed values."""
+    """Real measured latency (§11, G2-B Gate I).
+
+    Per-stage percentiles come from `pipeline_traces`, where each boundary
+    was stamped with a monotonic clock as it happened. Nothing here is
+    derived by subtracting one total from another, and the configured
+    latency ASSUMPTION used by backtests is reported separately so the two
+    can never be confused.
+    """
+    from app.models.trace import PipelineTrace
+    from app.services.observability.trace import STAGES, percentiles
+
+    traces = (await db.execute(select(PipelineTrace))).scalars().all()
+
+    measured_stages = []
+    for name in STAGES:
+        values = [
+            getattr(t, f"{name}_ms") for t in traces
+            if getattr(t, f"{name}_ms", None) is not None
+            # A borrowed duration is not an independent measurement and
+            # must not be presented as one (G2-B item 3).
+            and getattr(t, f"{name}_status", None) in ("COMPLETED", "FAILED")
+        ]
+        entry = {"stage": name, **percentiles(values)}
+        if name == "risk":
+            entry["independently_measured"] = False
+            entry["measurement_status"] = "COMBINED_WITH_DECISION"
+            entry["note"] = (
+                "Risk is evaluated inside the shared strategy call; its "
+                "independent duration is not measurable without changing "
+                "strategy architecture. Any duration recorded for this "
+                "stage is decision's, not risk's."
+            )
+        else:
+            entry["independently_measured"] = True
+        if name == "persist":
+            entry["scope"] = "RAW_TRANSACTION_EVIDENCE_ONLY"
+            entry["note"] = (
+                "Measures persistence of raw transaction evidence. The "
+                "trace row itself is written after the measured pipeline "
+                "ends and is not included here."
+            )
+        measured_stages.append(entry)
+
+    end_to_end = percentiles(
+        [t.end_to_end_ms for t in traces if t.end_to_end_ms is not None]
+    )
+    unaccounted = percentiles(
+        [t.unaccounted_ms for t in traces if t.unaccounted_ms is not None]
+    )
+
+    measured = {
+        "source": "pipeline_traces",
+        "traces": len(traces),
+        "stages": measured_stages,
+        "end_to_end_ms": end_to_end,
+        "unaccounted_ms": unaccounted,
+        "measurement": "MONOTONIC_CLOCK_AT_STAGE_BOUNDARIES",
+        "note": (
+            "unaccounted_ms is wall time inside a run that no stage "
+            "claimed — orchestration and un-instrumented waits."
+        ),
+    }
+    if not traces:
+        measured["data_available"] = False
+        measured["unavailable_reason"] = (
+            "No events have been processed since tracing was introduced, so "
+            "no stage boundary has ever been measured."
+        )
+
+    legacy = await _legacy_latency(db)
+    legacy["measured_stages"] = measured
+    legacy["configured_assumption"] = {
+        "note": (
+            "Backtests apply a CONFIGURED latency assumption. It is an "
+            "input to simulation, not a measurement of this system."
+        ),
+    }
+    return legacy
+
+
+async def _legacy_latency(db: AsyncSession) -> dict:
+    """Signal/decision latencies recorded before per-stage tracing."""
     signals = (await db.execute(select(Signal))).scalars().all()
     decisions = (await db.execute(select(Decision))).scalars().all()
 

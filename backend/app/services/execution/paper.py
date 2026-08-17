@@ -179,6 +179,7 @@ class PaperExecutor(BaseExecutor):
         detection_latency_ms: Optional[float] = None,
         wallet_score_at_entry: Optional[float] = None,
         decision_snapshot: Optional[dict] = None,
+        correlation_id: Optional[str] = None,
     ) -> ExecutionResult:
         """Open a simulated position. Idempotent on the source signature."""
         if observed_price_sol is None or observed_price_sol <= 0:
@@ -208,6 +209,8 @@ class PaperExecutor(BaseExecutor):
         now = datetime.now(timezone.utc)
 
         position = PaperPosition(
+            # Canonical id for the processing run (G2-B Gate L).
+            correlation_id=correlation_id,
             user_id=user_id,
             source_wallet_address=source_wallet_address,
             token_address=token_address,
@@ -232,6 +235,7 @@ class PaperExecutor(BaseExecutor):
             pg_insert(PaperOrder)
             .values([{
                 "id": uuid.uuid4(),
+                "correlation_id": correlation_id,
                 "user_id": user_id,
                 "decision_id": decision_id,
                 "position_id": position.id,

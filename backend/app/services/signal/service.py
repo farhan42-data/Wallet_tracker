@@ -51,6 +51,7 @@ async def create_signal(
     detected_at: datetime,
     current_price_sol: Optional[float] = None,
     liquidity_sol: Optional[float] = None,
+    correlation_id: Optional[str] = None,
 ) -> Tuple[Optional[Signal], bool]:
     """Persist a Signal. Returns (signal, created)."""
     key = signal_idempotency_key(parsed.signature, side)
@@ -81,6 +82,8 @@ async def create_signal(
     )
 
     signal = Signal(
+        # Canonical id for the processing run (G2-B Gate L).
+        correlation_id=correlation_id,
         wallet_id=wallet.id,
         wallet_address=wallet.address,
         transaction_signature=parsed.signature,

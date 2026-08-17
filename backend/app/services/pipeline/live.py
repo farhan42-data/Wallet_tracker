@@ -74,6 +74,8 @@ class LiveEventResult:
     fetch_ms: Optional[float] = None
     total_ms: Optional[float] = None
     detection_latency_ms: Optional[float] = None
+    #: Canonical id for this processing run (G2-B Gate L).
+    correlation_id: Optional[str] = None
 
     skipped_reason: Optional[str] = None
     error: Optional[str] = None
@@ -105,6 +107,7 @@ class LiveEventResult:
             "fetch_ms": self.fetch_ms,
             "total_ms": self.total_ms,
             "detection_latency_ms": self.detection_latency_ms,
+            "correlation_id": self.correlation_id,
             "skipped_reason": self.skipped_reason,
             "error": self.error,
             "wallet_score": self.wallet_score,
@@ -136,14 +139,46 @@ async def _already_stored(db: AsyncSession, signature: str) -> bool:
 
 
 async def handle_wallet_event(event: dict) -> dict:
-    """Entry point invoked by the listener for every detected signature."""
+    """Persist the measured trace regardless of how processing ends."""
+    trace_box = {}
+    try:
+        return await _handle_wallet_event_inner(event, trace_box)
+    finally:
+        t = trace_box.get("trace")
+        if t is not None:
+            await _persist_trace(t, trace_box.get("result") or _NullResult())
+
+
+class _NullResult:
+    stage = "unknown"
+
+
+async def _handle_wallet_event_inner(event: dict, trace_box: dict) -> dict:
+    """Entry point invoked by the listener for every detected signature.
+
+    Mints the canonical correlation_id for this processing run and begins
+    stage measurement (G2-B Gates I and L). The id belongs to the RUN, not
+    the transaction: replaying the same signature is a second run and gets
+    a second id.
+    """
+    from app.services.observability.trace import EventTrace, new_correlation_id
+
     started = datetime.now(timezone.utc)
     signature = event.get("signature")
+    trace = EventTrace(
+        correlation_id=event.get("correlation_id") or new_correlation_id(),
+        source_signature=signature,
+        wallet_address=event.get("wallet_address"),
+    ).begin(event_source=event.get("event_source", "UNKNOWN"))
+
     result = LiveEventResult(
         signature=signature or "",
         wallet_address=event.get("wallet_address"),
         detected_at=started,
     )
+    result.correlation_id = trace.correlation_id
+    trace_box["trace"] = trace
+    trace_box["result"] = result
 
     if not signature:
         result.stage = "rejected"
@@ -184,12 +219,10 @@ async def handle_wallet_event(event: dict) -> dict:
                 return result.as_dict()
 
         # ── Fetch the full transaction ──────────────────────────────
-        fetch_start = datetime.now(timezone.utc)
         provider = _get_provider()
-        parsed = await provider.get_transaction(signature)
-        result.fetch_ms = round(
-            (datetime.now(timezone.utc) - fetch_start).total_seconds() * 1000, 2
-        )
+        with trace.stage("fetch"):
+            parsed = await provider.get_transaction(signature)
+        result.fetch_ms = trace.stages["fetch"].duration_ms
 
         if parsed is None:
             result.stage = "skipped"
@@ -198,10 +231,11 @@ async def handle_wallet_event(event: dict) -> dict:
 
         # get_transaction has no wallet context, so re-parse with it — that
         # is what makes flow-based swap detection possible.
-        if parsed.raw_data:
-            parsed = provider._parse_helius_transaction(
-                parsed.raw_data, result.wallet_address
-            )
+        with trace.stage("parse"):
+            if parsed.raw_data:
+                parsed = provider._parse_helius_transaction(
+                    parsed.raw_data, result.wallet_address
+                )
 
         result.block_time = parsed.block_time
         if parsed.block_time:
@@ -233,6 +267,10 @@ async def handle_wallet_event(event: dict) -> dict:
 
         # ── Persist raw evidence, idempotently ──────────────────────
         async with async_session_factory() as db:
+          # Measures RAW TRANSACTION EVIDENCE persistence only. The trace
+          # row itself is written afterwards, outside the measured
+          # pipeline, so this is not "complete pipeline persistence".
+          with trace.stage("persist"):
             row = _row_from_parsed(parsed, wallet.id, wallet.address)
             stmt = (
                 pg_insert(WalletTransaction)
@@ -273,7 +311,7 @@ async def handle_wallet_event(event: dict) -> dict:
 
                 if result.classification == "SELL":
                     # A source sell closes any paper position we hold (§65).
-                    await _handle_source_sell(db, wallet, parsed, result)
+                    await _handle_source_sell(db, wallet, parsed, result, trace)
                     await db.commit()
                     return result.as_dict()
 
@@ -286,7 +324,7 @@ async def handle_wallet_event(event: dict) -> dict:
                     await db.commit()
                     return result.as_dict()
 
-                await _handle_source_buy(db, wallet, parsed, result, st)
+                await _handle_source_buy(db, wallet, parsed, result, st, trace)
                 await db.commit()
 
         logger.info(
@@ -313,7 +351,75 @@ async def handle_wallet_event(event: dict) -> dict:
 # does.
 
 
-async def _handle_source_buy(db, wallet, parsed, result, runtime) -> None:
+#: In-process record of observability failures, so a test (or an operator)
+#: can assert they were surfaced rather than swallowed.
+TRACE_PERSISTENCE_FAILURES: list = []
+
+
+async def _persist_trace(trace, result) -> None:
+    """Write the measured trace. Never raises into the pipeline.
+
+    A tracing failure must not fail an event: observability is there to
+    describe processing, not to gate it.
+    """
+    from app.models.trace import PipelineTrace
+    from sqlalchemy.dialects.postgresql import insert as _pg_insert
+    # Resolved at call time, not import time: the session factory is
+    # rebindable (integration tests swap in a NullPool engine), and a
+    # module-level binding would silently write to the wrong engine.
+    import app.core.database as _db
+
+    try:
+        trace.finish(outcome_stage=result.stage)
+        row = trace.to_row()
+        row["wall_clock_span_ms"] = trace.wall_clock_span_ms()
+        async with _db.async_session_factory() as db:
+            await db.execute(
+                _pg_insert(PipelineTrace)
+                .values(**row)
+                .on_conflict_do_nothing(index_elements=["correlation_id"])
+            )
+            await db.commit()
+    except Exception as exc:
+        # Non-fatal to the event pipeline, but NOT silent. A silent
+        # observability failure is how the VARCHAR(16) overflow hid: the
+        # pipeline worked, records were stamped, and no trace appeared.
+        detail = {
+            "correlation_id": getattr(trace, "correlation_id", None),
+            "source_signature": getattr(trace, "source_signature", None),
+            "failure_stage": "trace_persistence",
+            "exception_type": type(exc).__name__,
+            "error": str(exc)[:400],
+            "outcome_stage": getattr(result, "stage", None),
+        }
+        logger.error("Trace persistence failed", **detail)
+        TRACE_PERSISTENCE_FAILURES.append(detail)
+        try:
+            # Durable, queryable record of the observability failure.
+            import app.core.database as _db2
+            from app.models.system import SystemEvent as _SysEvent
+
+            async with _db2.async_session_factory() as db2:
+                db2.add(_SysEvent(
+                    event_type="TRACE_PERSISTENCE_FAILED",
+                    severity="ERROR",
+                    source="observability",
+                    message=(
+                        f"Could not persist pipeline trace "
+                        f"{detail['correlation_id']}: {detail['exception_type']}"
+                    ),
+                    details=detail,
+                ))
+                await db2.commit()
+        except Exception as inner:
+            logger.error(
+                "Could not record the trace-persistence failure either",
+                correlation_id=detail["correlation_id"],
+                exception_type=type(inner).__name__,
+            )
+
+
+async def _handle_source_buy(db, wallet, parsed, result, runtime, trace=None) -> None:
     """BUY → Signal → Intelligence → StrategyRuntime → Risk → Intent → Paper."""
     from app.services.signal.service import create_signal, derive_price_sol
     from app.services.intelligence.snapshot import snapshot_for_wallet
@@ -333,6 +439,7 @@ async def _handle_source_buy(db, wallet, parsed, result, runtime) -> None:
     signal, created = await create_signal(
         db, wallet=wallet, parsed=parsed, side="BUY",
         token_address=result.token_address, detected_at=detected_at,
+        correlation_id=trace.correlation_id if trace is not None else None,
     )
     if signal is None:
         result.stage = "no_signal"
@@ -407,7 +514,27 @@ async def _handle_source_buy(db, wallet, parsed, result, runtime) -> None:
         emergency_stop=runtime.emergency_stop_active,
         is_paused=runtime.is_paused,
     )
-    outcome = strategy_runtime.evaluate(ctx)
+    # The shared evaluator runs decision and risk together, so both stages
+    # are stamped around it rather than inventing a boundary that does not
+    # exist in the code (G2-B Gate I).
+    if trace is not None:
+        with trace.stage("decision"):
+            outcome = strategy_runtime.evaluate(ctx)
+        trace.stages["risk"].started_at = trace.stages["decision"].started_at
+        trace.stages["risk"].completed_at = trace.stages["decision"].completed_at
+        trace.stages["risk"].duration_ms = trace.stages["decision"].duration_ms
+        # NOT independently measured (G2-B item 3). Splitting
+        # StrategyRuntime.evaluate() purely to manufacture a timing
+        # boundary would change the strategy architecture, which this
+        # phase forbids — so the status says what is actually true.
+        trace.stages["risk"].status = "COMBINED_WITH_DECISION"
+        trace.stages["risk"].note = (
+            "Risk is evaluated inside the shared strategy call; its "
+            "independent duration is not measurable without changing "
+            "strategy architecture."
+        )
+    else:
+        outcome = strategy_runtime.evaluate(ctx)
 
     result.decision = outcome.action
     result.decision_reasons = outcome.reasons
@@ -418,11 +545,13 @@ async def _handle_source_buy(db, wallet, parsed, result, runtime) -> None:
     decision_row, _ = await persist_decision(
         db, signal=signal, user_id=wallet.user_id, wallet_id=wallet.id,
         result=outcome, intelligence=snapshot,
+        correlation_id=trace.correlation_id if trace is not None else None,
     )
     result.decision_id = str(decision_row.id)
 
     await persist_risk_event(
-        db, user_id=wallet.user_id, decision=decision_row, result=outcome
+        db, user_id=wallet.user_id, decision=decision_row, result=outcome,
+        correlation_id=trace.correlation_id if trace is not None else None,
     )
 
     if outcome.action in ("SKIP", "WATCH") or outcome.notional_sol <= 0:
@@ -434,16 +563,31 @@ async def _handle_source_buy(db, wallet, parsed, result, runtime) -> None:
         result.skipped_reason = "; ".join(outcome.risk_reasons)
         return
 
-    # 7 — TradeIntent, persisted before execution (§6)
-    intent, _ = await persist_trade_intent(
-        db, user_id=wallet.user_id, decision=decision_row,
-        signal=signal, result=outcome,
-    )
+    # 7 — TradeIntent, persisted before execution (§6). This is the
+    #     funding stage: capital is committed here, before any fill.
+    if trace is not None:
+        with trace.stage("funding"):
+            intent, _ = await persist_trade_intent(
+                db, user_id=wallet.user_id, decision=decision_row,
+                signal=signal, result=outcome,
+                correlation_id=trace.correlation_id if trace is not None else None,
+            )
+    else:
+        intent, _ = await persist_trade_intent(
+            db, user_id=wallet.user_id, decision=decision_row,
+            signal=signal, result=outcome,
+            correlation_id=trace.correlation_id if trace is not None else None,
+        )
     result.trade_intent_id = str(intent.id)
     await mark_intent(db, intent, ExecutionState.SUBMITTING)
 
     # 8 — Paper execution consumes the intent
-    exec_result = await paper_executor.submit_entry(
+    _exec_stage = (
+        trace.stage("execution") if trace is not None
+        else __import__("contextlib").nullcontext()
+    )
+    with _exec_stage:
+      exec_result = await paper_executor.submit_entry(
         db,
         user_id=wallet.user_id,
         token_address=result.token_address,
@@ -454,12 +598,13 @@ async def _handle_source_buy(db, wallet, parsed, result, runtime) -> None:
         decision_id=decision_row.id,
         detection_latency_ms=result.detection_latency_ms,
         wallet_score_at_entry=snapshot.overall_score,
+        correlation_id=(trace.correlation_id if trace is not None else None),
         decision_snapshot={
             "strategy": outcome.as_dict(),
             "intelligence": snapshot.as_dict(),
             "market": market.as_dict(),
         },
-    )
+      )
 
     await mark_intent(
         db, intent,
@@ -473,7 +618,7 @@ async def _handle_source_buy(db, wallet, parsed, result, runtime) -> None:
         result.skipped_reason = exec_result.reason
 
 
-async def _handle_source_sell(db, wallet, parsed, result) -> None:
+async def _handle_source_sell(db, wallet, parsed, result, trace=None) -> None:
     """SELL → close every open paper position in that token (§39)."""
     from app.services.signal.service import create_signal, derive_price_sol
     from app.services.execution.paper import (
@@ -485,6 +630,7 @@ async def _handle_source_sell(db, wallet, parsed, result) -> None:
     signal, _ = await create_signal(
         db, wallet=wallet, parsed=parsed, side="SELL",
         token_address=result.token_address, detected_at=detected_at,
+        correlation_id=trace.correlation_id if trace is not None else None,
     )
     if signal is not None:
         result.signal_id = str(signal.id)

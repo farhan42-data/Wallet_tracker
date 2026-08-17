@@ -34,6 +34,13 @@ class Signal(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     __tablename__ = "signals"
 
+    # Canonical id for the processing run that produced this record
+    # (G2-B Gate L). Distinct from the Solana signature and from this
+    # row's own primary key.
+    correlation_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+
     wallet_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("tracked_wallets.id", ondelete="CASCADE"),
         nullable=False,
@@ -82,6 +89,13 @@ class Decision(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Copy/Skip decision record with reasons."""
 
     __tablename__ = "decisions"
+
+    # Canonical id for the processing run that produced this record
+    # (G2-B Gate L). Distinct from the Solana signature and from this
+    # row's own primary key.
+    correlation_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
 
     signal_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("signals.id", ondelete="CASCADE"),
@@ -140,6 +154,13 @@ class RiskEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """Risk engine events: vetoes, limit breaches, alerts."""
 
     __tablename__ = "risk_events"
+
+    # Canonical id for the processing run that produced this record
+    # (G2-B Gate L). Distinct from the Solana signature and from this
+    # row's own primary key.
+    correlation_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"),

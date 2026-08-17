@@ -71,3 +71,8 @@ V8_MASTER_REGISTER.md
 
 # TypeScript incremental build artifact
 frontend/tsconfig.tsbuildinfo
+
+# Packaging exclusions (G2-B item 13) — keep archives free of secrets and
+# machine-specific build artefacts.
+__MACOSX/
+.DS_Store

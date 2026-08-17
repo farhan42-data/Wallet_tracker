@@ -165,6 +165,13 @@ class TradeIntent(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     __tablename__ = "trade_intents"
 
+    # Canonical id for the processing run that produced this record
+    # (G2-B Gate L). Distinct from the Solana signature and from this
+    # row's own primary key.
+    correlation_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
@@ -251,6 +258,13 @@ class PaperOrder(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     __tablename__ = "paper_orders"
 
+    # Canonical id for the processing run that produced this record
+    # (G2-B Gate L). Distinct from the Solana signature and from this
+    # row's own primary key.
+    correlation_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
@@ -300,6 +314,13 @@ class PaperPosition(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     """A simulated position tracked to exit (§7, §34)."""
 
     __tablename__ = "paper_positions"
+
+    # Canonical id for the processing run that produced this record
+    # (G2-B Gate L). Distinct from the Solana signature and from this
+    # row's own primary key.
+    correlation_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False

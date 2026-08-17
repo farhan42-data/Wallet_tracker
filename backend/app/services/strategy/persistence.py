@@ -37,6 +37,7 @@ async def persist_decision(
     wallet_id: uuid.UUID,
     result: StrategyDecision,
     intelligence,
+    correlation_id: Optional[str] = None,
 ) -> Tuple[Decision, bool]:
     """Persist the Decision. Idempotent per signal (§4)."""
     existing = (await db.execute(
@@ -60,6 +61,8 @@ async def persist_decision(
     )
 
     decision = Decision(
+        # Canonical id for the processing run (G2-B Gate L).
+        correlation_id=correlation_id,
         signal_id=signal.id,
         user_id=user_id,
         wallet_id=wallet_id,
@@ -100,10 +103,13 @@ async def persist_risk_event(
     user_id: uuid.UUID,
     decision: Decision,
     result: StrategyDecision,
+    correlation_id: Optional[str] = None,
 ) -> RiskEvent:
     """Every decision reaching risk gets a RiskEvent (§5)."""
     approved = result.risk_approved
     event = RiskEvent(
+        # Canonical id for the processing run (G2-B Gate L).
+        correlation_id=correlation_id,
         user_id=user_id,
         event_type="RISK_APPROVED" if approved else "RISK_REJECTED",
         severity="INFO" if approved else "WARNING",
@@ -135,6 +141,7 @@ async def persist_trade_intent(
     decision: Decision,
     signal: Signal,
     result: StrategyDecision,
+    correlation_id: Optional[str] = None,
 ) -> Tuple[Optional[TradeIntent], bool]:
     """Create the TradeIntent an approved decision must pass through (§6).
 
@@ -152,6 +159,8 @@ async def persist_trade_intent(
 
     now = datetime.now(timezone.utc)
     intent = TradeIntent(
+        # Canonical id for the processing run (G2-B Gate L).
+        correlation_id=correlation_id,
         user_id=user_id,
         decision_id=decision.id,
         idempotency_key=key,
