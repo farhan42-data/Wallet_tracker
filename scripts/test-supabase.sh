@@ -73,21 +73,27 @@ fi
 "$PYTHON" - "$TARGET_URL" <<'PY' || exit 1
 import sys
 sys.path.insert(0, ".")
-from tests.database import is_remote_url, parse_host, redact
+from app.core.config import settings
+from tests.database import (
+    WrongRemoteTarget, assert_is_intended_supabase, parse_host, redact,
+)
 
 url = sys.argv[1]
-host = parse_host(url)
 print(f"     url:  {redact(url)}")
-print(f"     host: {host}")
-if not is_remote_url(url):
-    print(
-        f"\nFAIL: {host!r} is not a remote host. This script exists to test "
-        "the real Supabase environment; refusing to run and report success "
-        "against a local database.",
-        file=sys.stderr,
-    )
+print(f"     host: {parse_host(url)}")
+
+# Being remote is not enough — an unrelated production database is also
+# remote. The DSN must identify the project the application is
+# configured for. Compares project references only; no secret is read
+# and none is printed.
+try:
+    ref = assert_is_intended_supabase(url, settings.SUPABASE_URL)
+except WrongRemoteTarget as exc:
+    print(f"\nFAIL: {exc}", file=sys.stderr)
     raise SystemExit(1)
-print("     confirmed remote")
+
+print(f"     project:  {ref[:4]}…{ref[-2:]} (matches SUPABASE_URL)")
+print("     confirmed: intended Supabase project")
 PY
 
 export DATABASE_URL="$TARGET_URL"
@@ -121,8 +127,9 @@ PY
 
 # 4 — Schema agreement, against the SAME url exported above.
 say "3/5  Migration head"
-current=$("$BACKEND/venv/bin/alembic" current 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
-head=$("$BACKEND/venv/bin/alembic" heads 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
+# Same interpreter as everything else in this script.
+current=$("$PYTHON" -m alembic current 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
+head=$("$PYTHON" -m alembic heads 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
 echo "     remote current:  ${current:-none}"
 echo "     repository head: ${head:-none}"
 if [ -z "$current" ] || [ "$current" != "$head" ]; then

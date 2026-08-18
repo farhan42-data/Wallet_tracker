@@ -40,7 +40,8 @@ from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 from app.models.base import Base  # noqa: E402
 import app.models  # noqa: F401,E402  (registers every table on Base)
 from tests.database import (  # noqa: E402
-    assert_safe_for_tests, parse_host, redact, resolve_test_database_url,
+    assert_safe_database_name, assert_safe_for_tests, parse_host, redact,
+    resolve_test_database_url,
 )
 
 #: Columns each migration adds. Verified after the chain runs, so a
@@ -74,7 +75,11 @@ def _admin_url(url: str) -> tuple:
     A database cannot be dropped while you are connected to it.
     """
     parts = urlsplit(url)
-    target = parts.path.lstrip("/")
+    # DROP/CREATE DATABASE cannot be parameterised, so the identifier is
+    # validated against an allowlist before it is interpolated. Quoting
+    # alone would turn a malformed name into a valid-but-wrong target
+    # instead of a refusal.
+    target = assert_safe_database_name(parts.path.lstrip("/"))
     return urlunsplit(parts._replace(path="/postgres")), target
 
 

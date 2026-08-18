@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **714 collected, 714 passed, 0 skipped, 0 failed, 0 errors, exit 0, 26.43s** (2026-08-18 18:24) — repeated consecutively: 714 passed, 26.32s, exit 0 |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **753 collected, 753 passed, 0 skipped, 0 failed, 0 errors, exit 0, 30.44s** (2026-08-18 19:22:37–19:23:12 PKT) — repeated consecutively from a reset database: 753 passed, 30.66s, exit 0, zero residue both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,18 +108,38 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 714/714, 0 failed, 0 errors, exit 0, **26.43s**; repeated **26.32s**, both leaving zero residue |
+| Current-tree local full regression | **PASS** — 753/753, 0 failed, 0 errors, exit 0, **30.44s**; repeated **30.66s**, zero residue both times |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, 30.42s, remote confirmed at `0007_trace_notes` |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, 28.81s, RTT p50 183.3ms, project identity verified against `SUPABASE_URL`, remote at `0007_trace_notes` |
+| Latest commit | see GIT below |
 
 Three database roles are now distinct: local development (`:5432`), local
 test (`:5433`, disposable, tmpfs), and Supabase (acceptance / migration /
-live only, reached solely through `scripts/test-supabase.sh` under an
-explicit `WALLET_AUTOPILOT_ACCEPTANCE=1` opt-in).
+live only).
+
+**The remote boundary is structural, not advisory.** It is enforced during
+pytest collection, so it holds for any invocation — a shell-script check
+would only have protected people who use the shell script, and
+`WALLET_AUTOPILOT_ACCEPTANCE=1 pytest tests/` sailed straight past it,
+pointing the destructive integration suite at Supabase. Verified
+behaviourally, including through subprocess `pytest` runs:
+
+| Invocation | Result |
+|---|---|
+| `pytest tests/` | local only |
+| `ACCEPTANCE=1 pytest tests/acceptance` | remote allowed (SELECT-only) |
+| `ACCEPTANCE=1 pytest tests/integration` | **refused**, exit 4 |
+| `ACCEPTANCE=1 pytest tests/` | **refused**, exit 4 |
+| `ACCEPTANCE=1 + ALLOW_REMOTE_MUTATION=1` | allowed, deliberate |
+
+Remote runs additionally verify **project identity**: the DSN's project
+reference must match the one in `SUPABASE_URL`, so a merely-remote
+database — someone else's production instance — is refused. The check
+compares identifiers only and reads no secret.
 
 `tests/database.py` **refuses** to run the suite against anything remote
 rather than silently redirecting it — the namespace teardown issues real
@@ -151,6 +171,39 @@ verified directly. The production constraint was **not** changed; the
 namespace removes its own audit rows before deleting its user, and a
 regression asserts both the cleanup and the constraint's delete rule, so
 a future schema change surfaces deliberately.
+
+---
+
+## OPEN DECISION — AUDIT-LOG RETENTION ON USER DELETION
+
+**Unresolved. Requires a product decision; not chosen unilaterally.**
+
+`audit_logs.user_id → users.id` is `ON DELETE NO ACTION`, the only one of
+13 foreign keys onto `users` that does not cascade. The model calls it an
+"immutable audit trail" and makes `user_id` nullable. Consequence,
+verified empirically rather than inferred: **deleting a user who has any
+audit row raises `ForeignKeyViolationError`.** Today no production path
+deletes a user, so this is latent rather than broken.
+
+The nullable column suggests `ON DELETE SET NULL` was intended — the
+record outliving the actor — but the constraint as declared prevents the
+deletion outright, so the schema currently expresses two different
+intentions. Candidate resolutions, none applied:
+
+| Option | Effect | Cost |
+|---|---|---|
+| Prohibit user deletion | Make the current behaviour explicit and documented | No deletion path for GDPR-style erasure |
+| Soft delete | `users.deleted_at`; rows never removed | Every query must respect the flag |
+| Anonymise the actor | `ON DELETE SET NULL`; entry survives without attribution | Loses who acted |
+| Retain actor, archive | Copy to an archive table before deletion | More machinery |
+
+This matters before multi-tenancy or any account-deletion feature, and it
+is a **production** question — the test suite does not depend on the
+answer. The namespace removes only its own audit rows before deleting its
+own disposable user, so production retention semantics are untouched
+whichever option is later chosen. Regressions assert both the cleanup and
+the constraint's current delete rule, so a future change surfaces
+deliberately rather than silently.
 
 ---
 

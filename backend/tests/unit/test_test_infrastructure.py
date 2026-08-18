@@ -17,6 +17,13 @@ import pytest
 
 from tests.database import (
     ALLOWED_TEST_HOSTS,
+    RemoteSuiteNotPermitted,
+    UnsafeDatabaseName,
+    WrongRemoteTarget,
+    assert_is_intended_supabase,
+    assert_safe_database_name,
+    assert_collection_permitted,
+    is_acceptance_path,
     DEFAULT_TEST_DATABASE_URL,
     ENV_VAR,
     UnsafeTestDatabase,
@@ -188,3 +195,253 @@ class TestAcceptanceOptIn:
         """Guards against a stray opt-in leaking into an ordinary run."""
         assert os.getenv("WALLET_AUTOPILOT_ACCEPTANCE") != "1"
         assert parse_host(resolve_test_database_url()) in ALLOWED_TEST_HOSTS
+
+
+class TestTheRemoteBoundaryIsStructural:
+    """The suite must not be able to reach the remote database.
+
+    `assert_collection_permitted` is enforced in `pytest_collection_modifyitems`,
+    so it applies to every invocation. These tests call it directly with
+    the paths pytest would collect; the subprocess tests below prove the
+    hook is actually wired in.
+    """
+
+    INTEGRATION = "tests/integration/test_live_to_paper.py"
+    ACCEPTANCE = "tests/acceptance/test_remote_readonly.py"
+
+    def test_normal_run_is_unaffected(self, monkeypatch):
+        monkeypatch.delenv("WALLET_AUTOPILOT_ACCEPTANCE", raising=False)
+        assert_collection_permitted([self.INTEGRATION, self.ACCEPTANCE])
+
+    def test_acceptance_suite_alone_is_permitted(self, monkeypatch):
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+        assert_collection_permitted([self.ACCEPTANCE])
+
+    def test_integration_tests_are_refused_remotely(self, monkeypatch):
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+        monkeypatch.delenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", raising=False)
+        with pytest.raises(RemoteSuiteNotPermitted):
+            assert_collection_permitted([self.INTEGRATION])
+
+    def test_whole_suite_is_refused_remotely(self, monkeypatch):
+        """The exact bypass this boundary exists to close."""
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+        monkeypatch.delenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", raising=False)
+        with pytest.raises(RemoteSuiteNotPermitted) as caught:
+            assert_collection_permitted([self.ACCEPTANCE, self.INTEGRATION])
+        assert "tests/acceptance" in str(caught.value)
+
+    def test_mutation_needs_both_switches(self, monkeypatch):
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+
+        monkeypatch.setenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", "1")
+        assert_collection_permitted([self.INTEGRATION])       # both → allowed
+
+        monkeypatch.setenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", "0")
+        with pytest.raises(RemoteSuiteNotPermitted):
+            assert_collection_permitted([self.INTEGRATION])   # one → refused
+
+    def test_mutation_switch_alone_grants_nothing(self, monkeypatch):
+        """Without the acceptance opt-in the run is local anyway."""
+        monkeypatch.delenv("WALLET_AUTOPILOT_ACCEPTANCE", raising=False)
+        monkeypatch.setenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", "1")
+        assert not acceptance_mode()
+        assert parse_host(resolve_test_database_url()) in ALLOWED_TEST_HOSTS
+
+    @pytest.mark.parametrize("path", [
+        "tests/integration/acceptance_helpers.py",
+        "tests/unit/test_acceptance_thing.py",
+        "tests/integration/acceptance/test_x.py",
+    ])
+    def test_lookalike_paths_do_not_pass_as_the_acceptance_suite(
+        self, monkeypatch, path
+    ):
+        """Path matching is by segment, so a name cannot smuggle a test in."""
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+        monkeypatch.delenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", raising=False)
+        assert not is_acceptance_path(path)
+        with pytest.raises(RemoteSuiteNotPermitted):
+            assert_collection_permitted([path])
+
+    def test_absolute_acceptance_paths_are_recognised(self):
+        """pytest hands the hook absolute paths, not repo-relative ones."""
+        assert is_acceptance_path(
+            "/Users/someone/proj/backend/tests/acceptance/test_remote_readonly.py"
+        )
+
+
+class TestTheHookIsActuallyWired:
+    """Prove the policy holds for a real `pytest` invocation.
+
+    Calling the function directly would pass even if nobody had connected
+    it to pytest. These run the real binary in a subprocess.
+    """
+
+    @staticmethod
+    def _run(args, env_extra):
+        import subprocess
+        import sys
+
+        env = dict(os.environ)
+        env.pop("WALLET_AUTOPILOT_ACCEPTANCE", None)
+        env.pop("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", None)
+        env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", *args],
+            capture_output=True, text=True, env=env,
+            # backend/, the rootdir pytest expects.
+            cwd=os.path.dirname(os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__))
+            )),
+            timeout=120,
+        )
+
+    def test_direct_pytest_cannot_bypass_the_policy(self):
+        """`WALLET_AUTOPILOT_ACCEPTANCE=1 pytest tests/` must fail."""
+        result = self._run(["tests/integration"], {"WALLET_AUTOPILOT_ACCEPTANCE": "1"})
+        assert result.returncode != 0, (
+            "a direct pytest invocation reached the remote database"
+        )
+        assert "tests/acceptance" in (result.stdout + result.stderr)
+
+    def test_ordinary_collection_still_works(self):
+        result = self._run(["tests/integration"], {})
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_both_switches_permit_collection(self):
+        result = self._run(["tests/integration"], {
+            "WALLET_AUTOPILOT_ACCEPTANCE": "1",
+            "WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION": "1",
+        })
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+class TestTheRemoteTargetMustBeTheIntendedProject:
+    """Being remote is not enough to be the right database.
+
+    Without an identity check the acceptance script would happily report
+    success against an unrelated production database that merely happens
+    to be remote.
+    """
+
+    SUPABASE_URL = "https://abcdefghijklmnopqrst.supabase.co"
+    POOLER = (
+        f"{D}://postgres.abcdefghijklmnopqrst:pw"
+        "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres"
+    )
+
+    def test_the_configured_project_is_accepted(self):
+        ref = assert_is_intended_supabase(self.POOLER, self.SUPABASE_URL)
+        assert ref == "abcdefghijklmnopqrst"
+
+    def test_a_direct_connection_is_accepted(self):
+        direct = f"{D}://postgres:pw@db.abcdefghijklmnopqrst.supabase.co:5432/postgres"
+        assert assert_is_intended_supabase(direct, self.SUPABASE_URL)
+
+    def test_a_different_supabase_project_is_refused(self):
+        """Remote, genuinely Supabase, and still the wrong database."""
+        other = (
+            f"{D}://postgres.zzzzzzzzzzzzzzzzzzzz:pw"
+            "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres"
+        )
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(other, self.SUPABASE_URL)
+
+    def test_a_local_target_is_refused(self):
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(DEFAULT_TEST_DATABASE_URL, self.SUPABASE_URL)
+
+    def test_an_unrelated_remote_database_is_refused(self):
+        unrelated = f"{D}://postgres:pw@prod-db.someone-else.com:5432/postgres"
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(unrelated, self.SUPABASE_URL)
+
+    def test_missing_configuration_is_refused_not_skipped(self):
+        for missing in (None, ""):
+            with pytest.raises(WrongRemoteTarget):
+                assert_is_intended_supabase(self.POOLER, missing)
+
+    def test_malformed_urls_are_refused(self):
+        with pytest.raises((WrongRemoteTarget, UnsafeTestDatabase)):
+            assert_is_intended_supabase("not-a-url", self.SUPABASE_URL)
+        with pytest.raises((WrongRemoteTarget, UnsafeTestDatabase)):
+            assert_is_intended_supabase(self.POOLER, "not-a-url")
+
+    def test_the_check_never_reveals_credentials(self):
+        other = (
+            f"{D}://postgres.zzzzzzzzzzzzzzzzzzzz:sup3rs3cret"
+            "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres"
+        )
+        with pytest.raises(WrongRemoteTarget) as caught:
+            assert_is_intended_supabase(other, self.SUPABASE_URL)
+        assert "sup3rs3cret" not in str(caught.value)
+
+    def test_the_real_configuration_agrees_with_itself(self):
+        """The live .env must satisfy the check the script performs."""
+        from app.core.config import settings
+
+        if not settings.SUPABASE_URL:
+            pytest.skip("SUPABASE_URL not configured in this environment")
+        ref = assert_is_intended_supabase(
+            settings.DATABASE_URL, settings.SUPABASE_URL
+        )
+        assert ref  # identifier only; never asserted against a literal
+
+
+class TestDatabaseNameValidation:
+    """DROP/CREATE DATABASE cannot be parameterised, so the name is
+    validated against an allowlist rather than escaped."""
+
+    def test_the_test_database_is_allowed(self):
+        assert assert_safe_database_name("wallet_autopilot_test") == (
+            "wallet_autopilot_test"
+        )
+
+    @pytest.mark.parametrize("name", [
+        'wallet_autopilot_test"; DROP DATABASE postgres; --',
+        "wallet_autopilot_test; DROP DATABASE postgres",
+        'wallet"; --',
+        "wallet autopilot test",
+        "wallet\ttest",
+        "wallet\ntest",
+        "wallet'test",
+        "WALLET_AUTOPILOT_TEST",
+        "1wallet",
+        "",
+        "x" * 64,
+    ])
+    def test_malformed_or_malicious_names_are_refused(self, name):
+        with pytest.raises(UnsafeDatabaseName):
+            assert_safe_database_name(name)
+
+    @pytest.mark.parametrize("name", ["postgres", "template1", "wallet_autopilot"])
+    def test_real_databases_are_refused_even_though_well_formed(self, name):
+        """The development and system databases must never be dropped."""
+        with pytest.raises(UnsafeDatabaseName):
+            assert_safe_database_name(name)
+
+    def test_a_non_string_is_refused(self):
+        with pytest.raises(UnsafeDatabaseName):
+            assert_safe_database_name(None)
+
+    def test_the_bootstrap_validates_before_interpolating(self):
+        """The admin-URL helper must refuse a hostile database name."""
+        import importlib.util
+        import os
+
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))),
+            "..", "scripts", "bootstrap_test_db.py",
+        )
+        spec = importlib.util.spec_from_file_location("bootstrap_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        hostile = f"{D}://postgres:postgres@127.0.0.1:5433/evil; DROP DATABASE x"
+        with pytest.raises(UnsafeDatabaseName):
+            module._admin_url(hostile)
+
+        admin, target = module._admin_url(DEFAULT_TEST_DATABASE_URL)
+        assert target == "wallet_autopilot_test"
+        assert admin.endswith("/postgres")

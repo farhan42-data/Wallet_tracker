@@ -18,7 +18,27 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 import app.core.database as db_module
-from tests.database import redact, resolve_test_database_url
+from tests.database import (
+    assert_collection_permitted, redact, resolve_test_database_url,
+)
+
+
+def pytest_collection_modifyitems(session, config, items):
+    """Enforce the remote boundary at collection time.
+
+    This is the structural half of the safety architecture. The shell
+    scripts refuse unsafe combinations too, but a shell check only
+    protects people who use the shell — `WALLET_AUTOPILOT_ACCEPTANCE=1
+    pytest tests/` would sail straight past it and point the destructive
+    integration suite at Supabase. Enforcing here means no invocation can
+    bypass the policy.
+    """
+    import pytest
+
+    try:
+        assert_collection_permitted(item.fspath for item in items)
+    except Exception as exc:
+        raise pytest.UsageError(str(exc))
 
 
 def pytest_report_header(config):

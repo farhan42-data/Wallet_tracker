@@ -84,8 +84,11 @@ say "5/6  Migration head"
   cd "$BACKEND"
   export PYTHONPATH="$BACKEND"
   export DATABASE_URL="${WALLET_AUTOPILOT_TEST_DATABASE_URL:-postgresql+asyncpg://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test}"
-  current=$("$BACKEND/venv/bin/alembic" current 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
-  head=$("$BACKEND/venv/bin/alembic" heads 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
+  # Same interpreter chosen above — invoking backend/venv/bin/alembic
+  # directly would use a different environment whenever $PYTHON fell back
+  # to python3.
+  current=$("$PYTHON" -m alembic current 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
+  head=$("$PYTHON" -m alembic heads 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
   echo "     current: ${current:-none}"
   echo "     head:    ${head:-none}"
   if [ "$current" != "$head" ]; then
