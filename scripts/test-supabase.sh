@@ -15,7 +15,7 @@
 #
 #   WALLET_AUTOPILOT_ACCEPTANCE=1 \
 #   WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION=1 \
-#   ACCEPTANCE_TESTS=tests/integration/test_wallet_removal.py::TestProvenanceQueries \
+#   ACCEPTANCE_TESTS=tests/acceptance/test_remote_mutating.py \
 #   ./scripts/test-supabase.sh
 #
 # Two gates rather than one, because "I want to check the remote schema"
@@ -29,8 +29,9 @@ BACKEND="$ROOT/backend"
 PYTHON="$BACKEND/venv/bin/python"
 [ -x "$PYTHON" ] || PYTHON="python3"
 
-#: SELECT-only. Safe to point at the real database.
-READONLY_TESTS="tests/acceptance"
+#: SELECT-only, and on the allowlist in tests/database.py. An array, so
+#: no word splitting or globbing can widen it.
+READONLY_TESTS=("tests/acceptance/test_remote_readonly.py")
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 
@@ -137,37 +138,62 @@ if [ -z "$current" ] || [ "$current" != "$head" ]; then
   exit 1
 fi
 
-# 5 — The subset. Read-only unless a second opt-in says otherwise.
+# 5 — The subset. Held in an array and validated target by target
+#     against the allowlist in tests/database.py, so neither word
+#     splitting nor a glob can broaden what runs against real data.
 say "4/5  Acceptance subset"
-TESTS="${ACCEPTANCE_TESTS:-$READONLY_TESTS}"
-if [ "$TESTS" != "$READONLY_TESTS" ]; then
-  if [ "${WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION:-0}" != "1" ]; then
-    cat >&2 <<MSG
 
-Refusing to run '$TESTS' against the remote database.
-
-Only '$READONLY_TESTS' is known to be SELECT-only. Anything else may
-create or delete real records — test_wallet_removal, for instance, writes
-and removes wallets.
-
-If you accept that this mutates the real database:
-
-  WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION=1
-
-MSG
-    exit 3
-  fi
-  echo "     MUTATING SUITE — explicitly authorised"
+TEST_ARGS=()
+if [ -n "${ACCEPTANCE_TESTS:-}" ]; then
+  # Split a caller-supplied list exactly once, then validate every
+  # element below. Nothing reaches pytest unchecked.
+  read -r -a TEST_ARGS <<< "$ACCEPTANCE_TESTS"
+else
+  TEST_ARGS=("${READONLY_TESTS[@]}")
 fi
-echo "     $TESTS"
+
+"$PYTHON" - "${TEST_ARGS[@]}" <<'VALIDATE' || exit 3
+import sys
+sys.path.insert(0, ".")
+from tests.database import (
+    approved_remote_tests, is_approved_remote_test, remote_mutation_allowed,
+)
+
+mutating = remote_mutation_allowed()
+requested = sys.argv[1:]
+rejected = [
+    t for t in requested
+    if not is_approved_remote_test(t.split("::", 1)[0], mutating)
+]
+
+if rejected:
+    approved = "\n  ".join(sorted(approved_remote_tests(mutating))) or "(none)"
+    print(
+        "\nRefusing to run these against the remote database:\n  "
+        + "\n  ".join(rejected)
+        + "\n\nApproved"
+        + (" (including mutating)" if mutating else "")
+        + ":\n  " + approved + "\n\n"
+        "The allowlist lives in tests/database.py and grants access per "
+        "FILE. WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION=1 authorises the "
+        "approved mutating tests -- not arbitrary paths.\n",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+if mutating:
+    print("     MUTATING category authorised")
+for target in requested:
+    print("     " + target)
+VALIDATE
 
 set +e
-WALLET_AUTOPILOT_ACCEPTANCE=1 "$PYTHON" -m pytest $TESTS -v -p no:cacheprovider
+WALLET_AUTOPILOT_ACCEPTANCE=1 "$PYTHON" -m pytest "${TEST_ARGS[@]}" -v -p no:cacheprovider
 CODE=$?
 set -e
 
 say "5/5  Result"
 echo "     target:    remote (see above)"
-echo "     suite:     $TESTS"
+echo "     suite:     ${TEST_ARGS[*]}"
 echo "     exit code: $CODE"
 exit $CODE

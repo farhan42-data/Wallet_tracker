@@ -17,13 +17,16 @@ import pytest
 
 from tests.database import (
     ALLOWED_TEST_HOSTS,
+    APPROVED_REMOTE_MUTATING_TESTS,
+    APPROVED_REMOTE_READONLY_TESTS,
     RemoteSuiteNotPermitted,
     UnsafeDatabaseName,
     WrongRemoteTarget,
     assert_is_intended_supabase,
     assert_safe_database_name,
     assert_collection_permitted,
-    is_acceptance_path,
+    is_approved_remote_test,
+    is_supabase_host,
     DEFAULT_TEST_DATABASE_URL,
     ENV_VAR,
     UnsafeTestDatabase,
@@ -231,15 +234,20 @@ class TestTheRemoteBoundaryIsStructural:
             assert_collection_permitted([self.ACCEPTANCE, self.INTEGRATION])
         assert "tests/acceptance" in str(caught.value)
 
-    def test_mutation_needs_both_switches(self, monkeypatch):
+    def test_integration_is_refused_with_either_switch_combination(
+        self, monkeypatch
+    ):
+        """Integration tests are never permitted remotely.
+
+        The mutation switch widens the ALLOWLIST, not the command line,
+        so an integration test cannot reach the real database by any
+        combination of environment variables.
+        """
         monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
-
-        monkeypatch.setenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", "1")
-        assert_collection_permitted([self.INTEGRATION])       # both → allowed
-
-        monkeypatch.setenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", "0")
-        with pytest.raises(RemoteSuiteNotPermitted):
-            assert_collection_permitted([self.INTEGRATION])   # one → refused
+        for value in ("0", "1"):
+            monkeypatch.setenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", value)
+            with pytest.raises(RemoteSuiteNotPermitted):
+                assert_collection_permitted([self.INTEGRATION])
 
     def test_mutation_switch_alone_grants_nothing(self, monkeypatch):
         """Without the acceptance opt-in the run is local anyway."""
@@ -252,22 +260,91 @@ class TestTheRemoteBoundaryIsStructural:
         "tests/integration/acceptance_helpers.py",
         "tests/unit/test_acceptance_thing.py",
         "tests/integration/acceptance/test_x.py",
+        "tests/acceptance/test_some_new_unapproved_test.py",
+        "tests/acceptance/conftest.py",
     ])
-    def test_lookalike_paths_do_not_pass_as_the_acceptance_suite(
-        self, monkeypatch, path
-    ):
-        """Path matching is by segment, so a name cannot smuggle a test in."""
+    def test_unapproved_paths_are_refused(self, monkeypatch, path):
+        """Access is per FILE. Living in tests/acceptance/ is not enough —
+        a new file there must be added to the allowlist deliberately."""
         monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
         monkeypatch.delenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", raising=False)
-        assert not is_acceptance_path(path)
+        assert not is_approved_remote_test(path)
         with pytest.raises(RemoteSuiteNotPermitted):
             assert_collection_permitted([path])
 
-    def test_absolute_acceptance_paths_are_recognised(self):
+    def test_absolute_paths_are_recognised(self):
         """pytest hands the hook absolute paths, not repo-relative ones."""
-        assert is_acceptance_path(
+        assert is_approved_remote_test(
             "/Users/someone/proj/backend/tests/acceptance/test_remote_readonly.py"
         )
+
+
+class TestMutationAuthorisesACategoryNotArbitraryPaths:
+    """The mutation switch must not become a skeleton key.
+
+    Authorising "writes are acceptable" cannot mean "any test may now run
+    against real research data". It authorises a reviewed set of files.
+    """
+
+    BOTH = {
+        "WALLET_AUTOPILOT_ACCEPTANCE": "1",
+        "WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION": "1",
+    }
+
+    @pytest.fixture(autouse=True)
+    def _both_switches(self, monkeypatch):
+        for key, value in self.BOTH.items():
+            monkeypatch.setenv(key, value)
+
+    @pytest.mark.parametrize("path", [
+        "tests/integration/test_wallet_removal.py",
+        "tests/integration/test_live_to_paper.py",
+        "tests/unit/test_scoring.py",
+        "tests/acceptance/test_not_approved.py",
+    ])
+    def test_unapproved_tests_still_refused_with_both_switches(self, path):
+        with pytest.raises(RemoteSuiteNotPermitted):
+            assert_collection_permitted([path])
+
+    def test_the_readonly_suite_is_still_permitted(self):
+        assert_collection_permitted(["tests/acceptance/test_remote_readonly.py"])
+
+    def test_the_mutating_category_is_currently_empty(self):
+        """Nothing has been approved to write to the real database.
+
+        If a file is ever added, that is a deliberate, reviewable change
+        and this test documents the moment it happens.
+        """
+        assert APPROVED_REMOTE_MUTATING_TESTS == frozenset()
+
+    def test_the_readonly_allowlist_is_exactly_what_ships(self):
+        assert APPROVED_REMOTE_READONLY_TESTS == frozenset({
+            "tests/acceptance/test_remote_readonly.py"
+        })
+
+
+class TestLoopbackTrustBoundary:
+    """P1-5: local means LOOPBACK, and must not quietly grow."""
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.5", "::1"])
+    def test_loopback_is_local(self, host):
+        assert_safe_for_tests(f"{D}://postgres:postgres@{_bracket(host)}:5433/x")
+
+    @pytest.mark.parametrize("host", [
+        "10.0.0.5", "192.168.1.10", "172.16.4.2", "169.254.1.1",
+    ])
+    def test_private_lan_addresses_are_not_local(self, host):
+        """A staging database on the LAN is not a test database.
+
+        If someone later swaps the loopback check for `is_private`, this
+        fails — which is the point.
+        """
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(f"{D}://postgres:postgres@{host}:5432/x")
+
+    def test_public_addresses_are_not_local(self):
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(f"{D}://postgres:postgres@8.8.8.8:5432/x")
 
 
 class TestTheHookIsActuallyWired:
@@ -308,11 +385,29 @@ class TestTheHookIsActuallyWired:
         result = self._run(["tests/integration"], {})
         assert result.returncode == 0, result.stdout + result.stderr
 
-    def test_both_switches_permit_collection(self):
+    def test_both_switches_still_refuse_the_integration_suite(self):
+        """The P0 case: mutation authority must not be a skeleton key."""
         result = self._run(["tests/integration"], {
             "WALLET_AUTOPILOT_ACCEPTANCE": "1",
             "WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION": "1",
         })
+        assert result.returncode != 0, (
+            "both switches allowed the integration suite to run against the "
+            "remote database"
+        )
+
+    def test_both_switches_still_refuse_the_whole_suite(self):
+        result = self._run(["tests/"], {
+            "WALLET_AUTOPILOT_ACCEPTANCE": "1",
+            "WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION": "1",
+        })
+        assert result.returncode != 0, result.stdout + result.stderr
+
+    def test_the_approved_readonly_file_collects_remotely(self):
+        result = self._run(
+            ["tests/acceptance/test_remote_readonly.py"],
+            {"WALLET_AUTOPILOT_ACCEPTANCE": "1"},
+        )
         assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -445,3 +540,186 @@ class TestDatabaseNameValidation:
         admin, target = module._admin_url(DEFAULT_TEST_DATABASE_URL)
         assert target == "wallet_autopilot_test"
         assert admin.endswith("/postgres")
+
+
+def _bracket(host: str) -> str:
+    """IPv6 literals need brackets inside a URL."""
+    return f"[{host}]" if ":" in host else host
+
+
+class TestSupabaseHostBinding:
+    """P0-1: identity is bound to the HOST, not just the username.
+
+    A matching project reference in the DSN username proves nothing on
+    its own — anyone can run a PostgreSQL server whose users are named
+    `postgres.<our_ref>`. Without the host check that server would pass
+    the reference comparison and receive whatever the acceptance suite
+    runs.
+    """
+
+    SUPABASE_URL = "https://abcdefghijklmnopqrst.supabase.co"
+    REF = "abcdefghijklmnopqrst"
+
+    def test_intended_pooler_host_and_ref_pass(self):
+        url = (f"{D}://postgres.{self.REF}:pw"
+               "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres")
+        assert assert_is_intended_supabase(url, self.SUPABASE_URL) == self.REF
+
+    def test_intended_direct_host_passes(self):
+        url = f"{D}://postgres:pw@db.{self.REF}.supabase.co:5432/postgres"
+        assert assert_is_intended_supabase(url, self.SUPABASE_URL) == self.REF
+
+    def test_correct_ref_on_a_foreign_host_is_refused(self):
+        """The attack the host binding exists to stop."""
+        url = f"{D}://postgres.{self.REF}:pw@evil.example.com:5432/postgres"
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(url, self.SUPABASE_URL)
+
+    def test_a_supabase_lookalike_domain_is_refused(self):
+        url = (f"{D}://postgres.{self.REF}:pw"
+               "@supabase.co.attacker.net:5432/postgres")
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(url, self.SUPABASE_URL)
+
+    def test_wrong_ref_on_a_real_supabase_host_is_refused(self):
+        url = (f"{D}://postgres.zzzzzzzzzzzzzzzzzzzz:pw"
+               "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres")
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(url, self.SUPABASE_URL)
+
+    def test_another_projects_direct_host_is_refused(self):
+        url = f"{D}://postgres:pw@db.zzzzzzzzzzzzzzzzzzzz.supabase.co:5432/postgres"
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(url, self.SUPABASE_URL)
+
+    def test_a_local_host_is_refused_even_with_the_right_username(self):
+        url = f"{D}://postgres.{self.REF}:pw@127.0.0.1:5433/postgres"
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(url, self.SUPABASE_URL)
+
+    @pytest.mark.parametrize("bad", ["not-a-url", "", f"{D}://"])
+    def test_malformed_dsn_is_refused(self, bad):
+        with pytest.raises((WrongRemoteTarget, UnsafeTestDatabase)):
+            assert_is_intended_supabase(bad, self.SUPABASE_URL)
+
+    @pytest.mark.parametrize("bad", ["not-a-url", "https://example.com", ""])
+    def test_malformed_supabase_url_is_refused(self, bad):
+        url = (f"{D}://postgres.{self.REF}:pw"
+               "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres")
+        with pytest.raises((WrongRemoteTarget, UnsafeTestDatabase)):
+            assert_is_intended_supabase(url, bad)
+
+    def test_host_predicate_rejects_suffix_lookalikes(self):
+        assert is_supabase_host("db.x.supabase.co")
+        assert is_supabase_host("aws-0-ap-northeast-1.pooler.supabase.com")
+        assert not is_supabase_host("supabase.co.attacker.net")
+        assert not is_supabase_host("notsupabase.com")
+        assert not is_supabase_host("evil.example.com")
+
+
+class TestBootstrapRefusesRemoteDestruction:
+    """P1-4: the destructive path is safe even bypassing the shell script.
+
+    bootstrap_test_db.py runs pg_terminate_backend, DROP DATABASE and
+    CREATE DATABASE. Its safety cannot depend on test-local.sh having
+    been the caller.
+    """
+
+    @staticmethod
+    def _module():
+        import importlib.util
+        import os
+
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))),
+            "..", "scripts", "bootstrap_test_db.py",
+        )
+        spec = importlib.util.spec_from_file_location("bootstrap_probe2", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @pytest.mark.parametrize("remote", [
+        f"{D}://postgres.abc:pw@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres",
+        f"{D}://postgres:pw@db.abcdefghijklmnopqrst.supabase.co:5432/postgres",
+        f"{D}://postgres:pw@prod.example.com:5432/wallet_autopilot_test",
+    ])
+    def test_admin_url_refuses_remote_targets(self, remote):
+        """_admin_url is the gate every destructive statement passes."""
+        module = self._module()
+        with pytest.raises((UnsafeTestDatabase, UnsafeDatabaseName)):
+            module._admin_url(remote)
+
+    def test_reset_never_connects_to_a_remote_database(self, monkeypatch):
+        """Prove no SQL is issued: a connection attempt would be a failure."""
+        import asyncio
+
+        module = self._module()
+
+        def explode(*args, **kwargs):
+            raise AssertionError(
+                "bootstrap tried to open a connection for a remote URL — "
+                "destructive SQL was one step away"
+            )
+
+        monkeypatch.setattr(module, "create_async_engine", explode)
+        remote = (f"{D}://postgres.abc:pw"
+                  "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres")
+        with pytest.raises((UnsafeTestDatabase, UnsafeDatabaseName)):
+            asyncio.get_event_loop().run_until_complete(module._reset(remote))
+
+    def test_a_local_url_with_a_forbidden_database_is_refused(self):
+        """Right host, wrong database — postgres itself must not be dropped."""
+        module = self._module()
+        with pytest.raises(UnsafeDatabaseName):
+            module._admin_url(f"{D}://postgres:postgres@127.0.0.1:5433/postgres")
+
+    def test_the_intended_local_target_is_accepted(self):
+        module = self._module()
+        admin, target = module._admin_url(DEFAULT_TEST_DATABASE_URL)
+        assert target == "wallet_autopilot_test"
+        assert admin.endswith("/postgres")
+
+
+class TestSuiteRemainsWarningFree:
+    """P1-6: the deprecated event_loop override must not come back."""
+
+    def test_no_custom_event_loop_fixture_exists(self):
+        """A redefined event_loop fixture reintroduces the deprecation."""
+        import os
+
+        tests_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        this_file = os.path.abspath(__file__)   # names the pattern to find it
+        needle = "def " + "event_loop("
+        offenders = []
+        for root, _, files in os.walk(tests_dir):
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(root, name)
+                if os.path.abspath(path) == this_file:
+                    continue
+                with open(path) as handle:
+                    text = handle.read()
+                if needle in text:
+                    offenders.append(path)
+        assert not offenders, (
+            f"a custom event_loop fixture is back in {offenders}; "
+            "pytest-asyncio deprecated it and it warns on every run"
+        )
+
+    def test_integration_collection_emits_no_warnings(self):
+        """Behavioural: run pytest and require a clean warning summary."""
+        import os
+        import subprocess
+        import sys
+
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "tests/integration",
+             "--collect-only", "-q", "-W", "error::DeprecationWarning"],
+            capture_output=True, text=True, timeout=120,
+            cwd=os.path.dirname(os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__)))),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr

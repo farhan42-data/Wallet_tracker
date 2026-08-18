@@ -74,10 +74,18 @@ def _admin_url(url: str) -> tuple:
 
     A database cannot be dropped while you are connected to it.
     """
+    # Both halves are validated HERE, because this function is the gate
+    # every destructive statement passes through. Checking only at the
+    # entry point would make the safety depend on the caller being
+    # main() — a direct `_reset(url)` would sail past it.
+    #
+    # The HOST first: pg_terminate_backend and DROP DATABASE against a
+    # remote instance are unrecoverable.
+    assert_safe_for_tests(url)
     parts = urlsplit(url)
-    # DROP/CREATE DATABASE cannot be parameterised, so the identifier is
-    # validated against an allowlist before it is interpolated. Quoting
-    # alone would turn a malformed name into a valid-but-wrong target
+    # Then the identifier. DROP/CREATE DATABASE cannot be parameterised,
+    # so the name is validated against an allowlist rather than escaped —
+    # quoting would turn a malformed name into a valid-but-wrong target
     # instead of a refusal.
     target = assert_safe_database_name(parts.path.lstrip("/"))
     return urlunsplit(parts._replace(path="/postgres")), target

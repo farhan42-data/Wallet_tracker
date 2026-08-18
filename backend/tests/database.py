@@ -51,7 +51,23 @@ ACCEPTANCE_ENV_VAR = "WALLET_AUTOPILOT_ACCEPTANCE"
 #: not share a switch.
 MUTATION_ENV_VAR = "WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION"
 
-#: The only directory whose tests may run against the remote database.
+#: The only FILES that may run against the remote database. A directory
+#: is too coarse: dropping a new file into tests/acceptance/ would
+#: otherwise gain remote access simply by existing. Adding an entry here
+#: is a deliberate, reviewable act.
+#:
+#: Read-only — every statement is a SELECT.
+APPROVED_REMOTE_READONLY_TESTS = frozenset({
+    "tests/acceptance/test_remote_readonly.py",
+})
+
+#: Approved MUTATING remote tests. Currently empty: nothing has been
+#: approved to write to the real database. The category exists so that
+#: WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION authorises a reviewed set
+#: rather than whatever paths happen to be on the command line.
+APPROVED_REMOTE_MUTATING_TESTS = frozenset()
+
+#: The directory the approved files live in.
 #: Everything in it is SELECT-only. The restriction is enforced during
 #: pytest collection (see tests/conftest.py), not merely by the shell
 #: script — a shell check protects only the people who use the shell
@@ -93,18 +109,26 @@ def remote_mutation_allowed() -> bool:
     return os.getenv(MUTATION_ENV_VAR) == "1"
 
 
-def is_acceptance_path(path: str) -> bool:
-    """True when a collected test lives in the read-only acceptance suite.
+def _repo_relative(path: str) -> str:
+    """`tests/...` form of an absolute path pytest hands the hook."""
+    normalised = os.path.normpath(str(path)).replace(os.sep, "/")
+    marker = "/tests/"
+    index = normalised.rfind(marker)
+    if index != -1:
+        return normalised[index + 1:]
+    return normalised.lstrip("./")
 
-    Compared on normalised path segments rather than by substring, so a
-    file called `tests/integration/acceptance_helpers.py` cannot pass as
-    a member of the acceptance suite.
-    """
-    parts = os.path.normpath(str(path)).replace(os.sep, "/").split("/")
-    for i in range(len(parts) - 1):
-        if parts[i] == "tests" and parts[i + 1] == "acceptance":
-            return True
-    return False
+
+def approved_remote_tests(include_mutating: bool) -> frozenset:
+    """The files permitted to run against the remote database."""
+    if include_mutating:
+        return APPROVED_REMOTE_READONLY_TESTS | APPROVED_REMOTE_MUTATING_TESTS
+    return APPROVED_REMOTE_READONLY_TESTS
+
+
+def is_approved_remote_test(path: str, include_mutating: bool = False) -> bool:
+    """True only for a file on the explicit remote allowlist."""
+    return _repo_relative(path) in approved_remote_tests(include_mutating)
 
 
 class RemoteSuiteNotPermitted(RuntimeError):
@@ -124,27 +148,31 @@ def assert_collection_permitted(paths) -> None:
     if not acceptance_mode():
         return
 
-    offenders = sorted({str(p) for p in paths if not is_acceptance_path(p)})
-    if not offenders:
-        return
+    mutating = remote_mutation_allowed()
+    permitted = approved_remote_tests(mutating)
 
-    if remote_mutation_allowed():
-        # Deliberately authorised: both switches are on.
+    offenders = sorted({
+        _repo_relative(p) for p in paths
+        if not is_approved_remote_test(p, mutating)
+    })
+    if not offenders:
         return
 
     sample = "\n  ".join(offenders[:5])
     more = f"\n  ... and {len(offenders) - 5} more" if len(offenders) > 5 else ""
+    approved = "\n  ".join(sorted(permitted)) or "(none)"
     raise RemoteSuiteNotPermitted(
         f"{ACCEPTANCE_ENV_VAR}=1 points the suite at the REMOTE database, "
-        f"but {len(offenders)} collected test(s) live outside "
-        f"{ACCEPTANCE_SUITE_DIR}:\n  {sample}{more}\n\n"
-        f"Only {ACCEPTANCE_SUITE_DIR} is SELECT-only. Integration tests "
-        f"create and delete records — running them here would mutate real "
-        f"data.\n\n"
-        f"  read-only acceptance:  {ACCEPTANCE_ENV_VAR}=1 pytest {ACCEPTANCE_SUITE_DIR}\n"
-        f"  ordinary testing:      ./scripts/test-local.sh\n\n"
-        f"If you genuinely intend to write to the remote database, that is "
-        f"a separate decision: also set {MUTATION_ENV_VAR}=1."
+        f"but {len(offenders)} collected test(s) are not on the remote "
+        f"allowlist:\n  {sample}{more}\n\n"
+        f"Approved for this run{' (including mutating)' if mutating else ''}:"
+        f"\n  {approved}\n\n"
+        f"The remote database holds real research data. Access is granted "
+        f"per FILE, not per directory or command-line path, so a new test "
+        f"cannot gain it by being dropped into the right folder.\n\n"
+        f"  read-only acceptance:  {ACCEPTANCE_ENV_VAR}=1 pytest "
+        f"tests/acceptance/test_remote_readonly.py\n"
+        f"  ordinary testing:      ./scripts/test-local.sh"
     )
 
 
@@ -190,8 +218,14 @@ def parse_host(url: str) -> str:
     return host.lower()
 
 
-def _is_private_address(host: str) -> bool:
-    """True when the host is a literal IP in a private/loopback range."""
+def _is_loopback_address(host: str) -> bool:
+    """True only for literal LOOPBACK IPs — 127.0.0.0/8 and ::1.
+
+    Deliberately NOT `is_private`. Broadening this to RFC1918 would trust
+    every host on the developer's LAN, including a staging database
+    someone happens to run at 10.0.0.5. The suite issues real DELETEs;
+    the trust boundary stays at the loopback interface.
+    """
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
@@ -234,7 +268,7 @@ def assert_safe_for_tests(url: str) -> None:
 
     host = parse_host(url)          # raises on anything malformed
 
-    if host in ALLOWED_TEST_HOSTS or _is_private_address(host):
+    if host in ALLOWED_TEST_HOSTS or _is_loopback_address(host):
         return
 
     raise UnsafeTestDatabase(
@@ -258,7 +292,7 @@ def is_remote_url(url: str) -> bool:
     remote environment before it claims to have tested it.
     """
     host = parse_host(url)
-    return host not in ALLOWED_TEST_HOSTS and not _is_private_address(host)
+    return host not in ALLOWED_TEST_HOSTS and not _is_loopback_address(host)
 
 
 # ── Remote project identity ──────────────────────────────────────────
@@ -314,12 +348,34 @@ def database_url_project_ref(database_url: str) -> str:
     )
 
 
+#: Domains Supabase actually serves databases from. A host must END with
+#: one of these — `supabase.co.attacker.net` ends with `.attacker.net`.
+_SUPABASE_DOMAINS = (".supabase.co", ".supabase.com")
+
+
+def is_supabase_host(host: str) -> bool:
+    """True when the hostname belongs to Supabase itself."""
+    return any(host.endswith(domain) for domain in _SUPABASE_DOMAINS)
+
+
 def assert_is_intended_supabase(database_url: str, supabase_url) -> str:
     """Confirm the DSN points at the configured Supabase project.
 
-    Returns the project reference so the caller can display it; it is an
-    identifier, not a credential. Raises on a local target, an unrelated
-    remote target, a malformed URL, or missing configuration.
+    BOTH conditions must hold:
+
+    1. the HOSTNAME is a Supabase-served host, in one of the two forms
+       this application uses — `db.<ref>.supabase.co` (direct) or
+       `*.pooler.supabase.com` (pooler); and
+    2. the PROJECT REFERENCE matches the one in SUPABASE_URL.
+
+    The username alone is not proof of identity. Anyone can stand up a
+    PostgreSQL server and authenticate its users as `postgres.<our_ref>`;
+    without the host check that server would satisfy a reference
+    comparison and receive whatever the acceptance suite runs.
+
+    Returns the project reference so the caller can display it — an
+    identifier, not a credential. Raises on a local target, a non-Supabase
+    host, the wrong project, a malformed URL or missing configuration.
     """
     if not supabase_url:
         raise WrongRemoteTarget(
@@ -335,12 +391,32 @@ def assert_is_intended_supabase(database_url: str, supabase_url) -> str:
         )
 
     expected = supabase_project_ref(supabase_url)
+    host = parse_host(database_url)
+
+    # 1 — the host must be Supabase's, in a form this application uses.
+    if not is_supabase_host(host):
+        raise WrongRemoteTarget(
+            f"Host {host!r} is not a Supabase host. A matching project "
+            "reference in the username proves nothing on its own — any "
+            "server can present one — so the hostname is checked first."
+        )
+
+    is_pooler = host.endswith(".pooler.supabase.com")
+    is_direct = host == f"db.{expected}.supabase.co"
+    if not (is_pooler or is_direct):
+        raise WrongRemoteTarget(
+            f"Host {host!r} is a Supabase domain but not a form this "
+            f"application connects through. Expected either "
+            f"db.<project>.supabase.co or a *.pooler.supabase.com host."
+        )
+
+    # 2 — and the project reference must match.
     actual = database_url_project_ref(database_url)
     if actual != expected:
         raise WrongRemoteTarget(
-            f"The database belongs to project {actual!r}, but the "
-            f"application is configured for {expected!r}. Refusing to test "
-            "an unrelated database."
+            f"The database belongs to a different Supabase project than the "
+            f"one this application is configured for. Refusing to test an "
+            f"unrelated database."
         )
     return expected
 

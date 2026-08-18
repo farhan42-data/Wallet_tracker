@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **753 collected, 753 passed, 0 skipped, 0 failed, 0 errors, exit 0, 30.44s** (2026-08-18 19:22:37–19:23:12 PKT) — repeated consecutively from a reset database: 753 passed, 30.66s, exit 0, zero residue both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **794 collected, 794 passed, 0 skipped, 0 failed, 0 errors, exit 0, 31.85s** (2026-08-18 19:44:57–19:45:32 PKT) — repeated from a second reset database: 794 passed, 31.72s, exit 0, zero residue both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,13 +108,13 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 753/753, 0 failed, 0 errors, exit 0, **30.44s**; repeated **30.66s**, zero residue both times |
+| Current-tree local full regression | **PASS** — 794/794, 0 failed, 0 errors, exit 0, **31.85s**; repeated **31.72s**, zero residue both times |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, 28.81s, RTT p50 183.3ms, project identity verified against `SUPABASE_URL`, remote at `0007_trace_notes` |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 194.7ms, host-bound project identity verified, remote at `0007_trace_notes` |
 | Latest commit | see GIT below |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -136,10 +136,30 @@ behaviourally, including through subprocess `pytest` runs:
 | `ACCEPTANCE=1 pytest tests/` | **refused**, exit 4 |
 | `ACCEPTANCE=1 + ALLOW_REMOTE_MUTATION=1` | allowed, deliberate |
 
-Remote runs additionally verify **project identity**: the DSN's project
-reference must match the one in `SUPABASE_URL`, so a merely-remote
-database — someone else's production instance — is refused. The check
-compares identifiers only and reads no secret.
+**Remote access is granted per FILE, not per directory or path.** The
+allowlist lives in `tests/database.py`. `ALLOW_REMOTE_MUTATION=1`
+authorises an approved *category* — currently empty, since nothing has
+been approved to write to the real database — rather than whatever paths
+appear on the command line. Dropping a new file into `tests/acceptance/`
+grants it nothing.
+
+**Project identity is host-bound.** Both conditions must hold: the
+hostname is a Supabase-served host in a form this application uses
+(`db.<ref>.supabase.co` or `*.pooler.supabase.com`), **and** the project
+reference matches `SUPABASE_URL`. The username alone is not proof —
+anyone can run a server whose users are named `postgres.<our_ref>`, and
+without the host check that server would pass a reference comparison and
+receive whatever the acceptance suite runs. Refused: correct reference on
+a foreign host, `supabase.co.attacker.net`, a different project on a real
+Supabase host, and any malformed URL. The check reads no secret and
+prints none.
+
+The destructive bootstrap validates **both** the host and the database
+identifier inside the function every `DROP DATABASE` passes through, so
+the guarantee survives a caller that bypasses the shell script. `local`
+means **loopback only** — never RFC1918, since a staging database on the
+developer's LAN is not a test database; a regression fails if that is
+ever broadened.
 
 `tests/database.py` **refuses** to run the suite against anything remote
 rather than silently redirecting it — the namespace teardown issues real
