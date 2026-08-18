@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `cd backend && python -m pytest tests/ -v` | **662 collected, 662 passed, 0 skipped, 0 failed, 0 errors, exit 0, 23.11s** (2026-08-18 17:49:49–17:50:13 PKT) |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **714 collected, 714 passed, 0 skipped, 0 failed, 0 errors, exit 0, 26.43s** (2026-08-18 18:24) — repeated consecutively: 714 passed, 26.32s, exit 0 |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -107,12 +107,14 @@ its rows.
 | | |
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
-| Command | `./scripts/test-local.sh` (or `cd backend && python -m pytest tests/ -v`) |
-| Current-tree local full regression | **PASS** — 662/662, 0 failed, 0 errors, exit 0, **23.11s** |
+| Command | `./scripts/test-local.sh` |
+| Current-tree local full regression | **PASS** — 714/714, 0 failed, 0 errors, exit 0, **26.43s**; repeated **26.32s**, both leaving zero residue |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
-| Schema | `Base.metadata.create_all` + `alembic stamp head`; `alembic current` == `alembic heads` == `0007_trace_notes` |
+| Determinism | database dropped and recreated per run; container stays warm |
+| Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, 30.42s, remote confirmed at `0007_trace_notes` |
 
 Three database roles are now distinct: local development (`:5432`), local
 test (`:5433`, disposable, tmpfs), and Supabase (acceptance / migration /
@@ -124,20 +126,31 @@ rather than silently redirecting it — the namespace teardown issues real
 DELETEs, so a misconfigured run could destroy real research observations.
 Every run prints the database it is using in the pytest header.
 
-**Why the schema is created rather than migrated.** Migration `0001`
-states that earlier tables came from `create_all`, so Alembic is not the
-authority for the base schema; `0002` has no existence guard and fails on
-a genuinely empty database. `scripts/bootstrap_test_db.py` therefore
-builds the schema the way the real database was built, then verifies that
-9 tables carry every column the migration chain adds, so model/migration
-drift surfaces immediately.
+**Migration strategy.** `create_all` first, then the real migration
+chain. Migration `0001` records that earlier tables came from
+`create_all`, so Alembic is not the authority for the base schema and
+`0002` (no existence guard) fails on an empty database — but the chain
+runs correctly *on top of* `create_all`, and all seven revisions execute.
+An earlier version stamped head instead, which silently skipped migration
+`0004` and left the test database without `ix_decisions_wallet_id` — the
+index that stops a wallet delete full-scanning `decisions`. The bootstrap
+now asserts that index exists, so a stamp can never masquerade as a
+migration again.
 
-**Known limitation.** Three integration files predating the namespace
-approach (`test_activity_e2e`, `test_live_to_paper`, `test_wallet_removal`)
-reuse stable identities instead of cleaning up, leaving a few rows behind.
-Two consecutive full runs both passed, so they are idempotent on reuse,
-and the local database is disposable — but they are not namespace-isolated
-and should be converted before any concurrent execution.
+**Isolation.** Every integration test now owns a namespace. The three
+files that predated the abstraction (`test_activity_e2e`,
+`test_live_to_paper`, `test_wallet_removal`) were converted: no shared
+user, no shared wallet address, no shared signatures. Two consecutive
+full runs leave **zero rows** in every table checked, where the previous
+arrangement left 4 users, 2 wallets and 24 transactions.
+
+`audit_logs` is the one FK onto `users` that does not cascade — by
+design, since the model describes an immutable trail with a nullable
+`user_id`. Deleting a user with audit rows raises `ForeignKeyViolation`,
+verified directly. The production constraint was **not** changed; the
+namespace removes its own audit rows before deleting its user, and a
+regression asserts both the cleanup and the constraint's delete rule, so
+a future schema change surfaces deliberately.
 
 ---
 

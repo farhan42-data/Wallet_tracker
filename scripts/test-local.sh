@@ -9,6 +9,12 @@
 #
 #   ./scripts/test-local.sh                 # whole suite
 #   ./scripts/test-local.sh tests/unit -x   # anything after is passed to pytest
+#   NO_RESET=1 ./scripts/test-local.sh ...  # keep the current data
+#
+# The database is dropped and recreated before each run, so a regression
+# always starts from an identical schema and cannot inherit residue from
+# the run before it. The CONTAINER is left warm — only the database
+# inside it is replaced, which takes well under a second.
 #
 # Exits with pytest's real exit code. Nothing is retried: a failed test
 # stays a failed test.
@@ -59,10 +65,18 @@ until docker exec "$CONTAINER" pg_isready -U postgres -d wallet_autopilot_test >
 done
 echo "     ready in $(( $(date +%s) - start ))s"
 
-# 4 — Schema. See scripts/bootstrap_test_db.py for why this is
-#     create_all + stamp rather than a bare `alembic upgrade head`.
+# 4 — Deterministic schema. The database is replaced outright rather
+#     than truncated: no constraint is disabled and no table is emptied
+#     by hand, so cascade behaviour under test stays exactly as declared.
+#     See scripts/bootstrap_test_db.py for why create_all precedes the
+#     migration chain.
 say "4/6  Schema"
-( cd "$BACKEND" && "$PYTHON" "$ROOT/scripts/bootstrap_test_db.py" )
+RESET_FLAG="--reset"
+if [ "${NO_RESET:-0}" = "1" ]; then
+  RESET_FLAG=""
+  echo "     NO_RESET=1 — keeping existing data (not a deterministic run)"
+fi
+( cd "$BACKEND" && "$PYTHON" "$ROOT/scripts/bootstrap_test_db.py" $RESET_FLAG )
 
 # 5 — Confirm the migration head matches the repository.
 say "5/6  Migration head"

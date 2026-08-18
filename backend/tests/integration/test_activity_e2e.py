@@ -34,62 +34,42 @@ from app.services.blockchain.providers import ParsedTransaction
 from app.services.pipeline.live import _handle_source_buy, LiveEventResult
 from app.services.runtime import state as runtime_state
 from app.services.activity.service import fetch_activity, fetch_summary
+from tests.integration.namespace import create_namespace, destroy_namespace
 
-TOKEN = "ActivityTok11111111111111111111111111111"
-UID = uuid.UUID("00000000-0000-0000-0000-0000000000ac")
-# Deterministic, structurally VALID Solana address (base58, 32 bytes).
-# The old literal was not decodable base58, so provenance classified it
-# SYNTHETIC and G2 correctly excluded its transactions from the price
-# series — leaving the pipeline with no market data and no fill. An E2E
-# test must exercise the pipeline on data the pipeline will accept.
-ADDR = "F3EQSTKJbZpvSujQCp6rmYuKhm93C6BJEAm5xQSPhkv6"
+# The wallet address and token are generated per namespace. They are
+# still structurally VALID base58 (32 bytes) — an earlier literal was not
+# decodable, so provenance classified it SYNTHETIC, G2 excluded its
+# transactions from the price series, and the pipeline had no market data
+# to fill against. An E2E test must run on data the pipeline accepts.
 
 
-def make_buy(signature: str, block_time: datetime, price=0.001, sol=2.0):
+def make_buy(signature: str, block_time: datetime, token: str,
+             price=0.001, sol=2.0):
     """TEST FIXTURE — a synthetic BUY swap."""
     return ParsedTransaction(
         signature=signature, slot=1, block_time=block_time, success=True,
         fee_sol=0.000005, transaction_type="SWAP", is_swap=True,
         token_in_address=SOL_MINT, token_in_amount=sol,
-        token_out_address=TOKEN, token_out_amount=sol / price,
+        token_out_address=token, token_out_amount=sol / price,
         value_sol=sol, dex="pump_fun", program_id=None, raw_data=None,
     )
 
 
 @pytest.fixture
 async def monitored_wallet():
-    async with db_module.async_session_factory() as db:
-        # The unique key is (user_id, address), so a stale row belonging to
-        # this fixture's user must be matched on BOTH. Selecting by address
-        # alone missed it and the subsequent insert hit a duplicate.
-        stale = (await db.execute(
-            select(TrackedWallet).where(TrackedWallet.address == ADDR)
-        )).scalars().all()
-        w = next((x for x in stale if x.user_id == UID), None)
+    """A monitored wallet inside its own namespace.
 
-        await db.execute(delete(PaperOrder).where(PaperOrder.user_id == UID))
-        await db.execute(delete(PaperPosition).where(PaperPosition.user_id == UID))
-        await db.execute(delete(RiskEvent).where(RiskEvent.user_id == UID))
-        await db.execute(delete(TradeIntent).where(TradeIntent.user_id == UID))
-        await db.execute(delete(Decision).where(Decision.user_id == UID))
-        # Remove every row carrying this address, whichever user owns it —
-        # leftovers from an interrupted run are otherwise invisible here.
-        for x in stale:
-            await db.execute(delete(Signal).where(Signal.wallet_id == x.id))
-            await db.execute(delete(WalletTrade).where(WalletTrade.wallet_id == x.id))
-            await db.execute(
-                delete(WalletTransaction).where(WalletTransaction.wallet_id == x.id)
-            )
-            await db.delete(x)
-        await db.commit()
+    Previously this fixture owned a fixed user and address and cleaned up
+    by deleting table by table in a hand-maintained order. That left
+    residue between runs and could not be run concurrently. The namespace
+    gives the test its own user, so one cascading delete removes exactly
+    its rows and two runs cannot collide.
+    """
+    ns = await create_namespace()
 
     async with db_module.async_session_factory() as db:
-        if not (await db.execute(select(User).where(User.id == UID))).scalar_one_or_none():
-            db.add(User(id=UID, email="activity@test.local", is_active=True))
-            await db.flush()
-
         wallet = TrackedWallet(
-            user_id=UID, address=ADDR, label="Activity E2E",
+            user_id=ns.user_id, address=ns.wallet_address, label="Activity E2E",
             status=WalletStatus.MONITORING,
             # Explicitly a fixture: the address is valid base58 so the
             # pipeline accepts it, but its trades are seeded and must
@@ -104,9 +84,9 @@ async def monitored_wallet():
         base = datetime.now(timezone.utc) - timedelta(days=20)
         for i in range(30):
             db.add(WalletTrade(
-                wallet_id=wallet.id, wallet_address=ADDR,
+                wallet_id=wallet.id, wallet_address=ns.wallet_address,
                 token_address=f"Hist{i:037d}", side=TradeSide.BUY,
-                entry_signature=f"acthist{i}",
+                entry_signature=ns.signature("acthist"),
                 entry_time=base + timedelta(hours=i),
                 entry_price_sol=0.001, entry_amount=1000.0, entry_value_sol=1.0,
                 exit_time=base + timedelta(hours=i, minutes=20),
@@ -119,37 +99,39 @@ async def monitored_wallet():
         now = datetime.now(timezone.utc)
         for i in range(12):
             db.add(WalletTransaction(
-                wallet_id=wallet.id, wallet_address=ADDR,
-                signature=f"actseed_{uuid.uuid4().hex[:14]}",
+                wallet_id=wallet.id, wallet_address=ns.wallet_address,
+                signature=ns.signature("actseed"),
                 slot=200 + i, block_time=now - timedelta(minutes=12 - i),
                 transaction_type=TransactionType.SWAP, is_swap=True,
                 token_in_address=SOL_MINT, token_in_amount=1.0,
-                token_out_address=TOKEN, token_out_amount=1000.0,
+                token_out_address=ns.token_address, token_out_amount=1000.0,
                 value_sol=1.0, success=True, fee_sol=0.000005,
             ))
         await db.flush()
 
-        st = await runtime_state.get_state(db, UID)
+        st = await runtime_state.get_state(db, ns.user_id)
         st.trading_mode = "PAPER"
         st.is_paused = False
         st.emergency_stop_active = False
         await db.commit()
         wid = wallet.id
 
-    yield {"wallet_id": wid, "user_id": UID, "address": ADDR}
+    yield {
+        "wallet_id": wid, "user_id": ns.user_id,
+        "address": ns.wallet_address, "token": ns.token_address, "ns": ns,
+    }
 
-    async with db_module.async_session_factory() as db:
-        await db.execute(delete(PaperOrder).where(PaperOrder.user_id == UID))
-        await db.execute(delete(PaperPosition).where(PaperPosition.user_id == UID))
-        await db.commit()
+    await destroy_namespace(ns)
 
 
 async def run_buy(ctx, signature, *, price=0.001, sol=2.0, emergency=False):
     now = datetime.now(timezone.utc)
-    parsed = make_buy(signature, now - timedelta(seconds=2), price=price, sol=sol)
+    parsed = make_buy(signature, now - timedelta(seconds=2), ctx["token"],
+                      price=price, sol=sol)
     result = LiveEventResult(
         signature=signature, wallet_address=ctx["address"], detected_at=now,
-        token_address=TOKEN, classification="BUY", detection_latency_ms=2000.0,
+        token_address=ctx["token"], classification="BUY",
+        detection_latency_ms=2000.0,
     )
     async with db_module.async_session_factory() as db:
         wallet = (await db.execute(
@@ -268,12 +250,13 @@ class TestNegativeCases:
             signature=sig, slot=1, block_time=now, success=True, fee_sol=0.0,
             transaction_type="SWAP", is_swap=True,
             token_in_address=SOL_MINT, token_in_amount=None,
-            token_out_address=TOKEN, token_out_amount=None,
+            token_out_address=monitored_wallet["token"], token_out_amount=None,
             value_sol=None, dex="pump_fun", program_id=None, raw_data=None,
         )
         result = LiveEventResult(
             signature=sig, wallet_address=monitored_wallet["address"],
-            detected_at=now, token_address=TOKEN, classification="BUY",
+            detected_at=now, token_address=monitored_wallet["token"],
+            classification="BUY",
         )
         async with db_module.async_session_factory() as db:
             wallet = (await db.execute(

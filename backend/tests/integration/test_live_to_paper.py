@@ -26,11 +26,15 @@ from app.services.blockchain.helius_provider import SOL_MINT
 from app.services.blockchain.providers import ParsedTransaction
 from app.services.pipeline.live import _handle_source_buy, _handle_source_sell, LiveEventResult
 from app.services.runtime import state as runtime_state
+from tests.integration.namespace import create_namespace, destroy_namespace
 
+#: Used only by the standalone strategy check below, which evaluates an
+#: unknown wallet in memory and writes nothing. Namespaced tests take
+#: their token from the namespace instead.
 TOKEN = "E2ETestTok111111111111111111111111111111"
 
 
-def make_swap(signature, block_time, *, buy: bool, price: float, sol: float):
+def make_swap(signature, block_time, token, *, buy: bool, price: float, sol: float):
     """A deterministic swap fixture (§72)."""
     qty = sol / price
     if buy:
@@ -38,13 +42,13 @@ def make_swap(signature, block_time, *, buy: bool, price: float, sol: float):
             signature=signature, slot=1, block_time=block_time, success=True,
             fee_sol=0.000005, transaction_type="SWAP", is_swap=True,
             token_in_address=SOL_MINT, token_in_amount=sol,
-            token_out_address=TOKEN, token_out_amount=qty,
+            token_out_address=token, token_out_amount=qty,
             value_sol=sol, dex="pump_fun", program_id=None, raw_data=None,
         )
     return ParsedTransaction(
         signature=signature, slot=2, block_time=block_time, success=True,
         fee_sol=0.000005, transaction_type="SWAP", is_swap=True,
-        token_in_address=TOKEN, token_in_amount=qty,
+        token_in_address=token, token_in_amount=qty,
         token_out_address=SOL_MINT, token_out_amount=sol,
         value_sol=sol, dex="pump_fun", program_id=None, raw_data=None,
     )
@@ -52,41 +56,18 @@ def make_swap(signature, block_time, *, buy: bool, price: float, sol: float):
 
 @pytest.fixture
 async def wallet_with_history():
-    """A tracked wallet with enough completed trades to be scorable."""
-    uid = uuid.UUID("00000000-0000-0000-0000-0000000000e2")
-    # See note in test_activity_e2e.py: must be valid base58/32 bytes
-    # so provenance classifies it REAL and its prints are admissible.
-    addr = "HcU7y71QVaiJzNxysfUH8LLHrrMAhHBHBiUwei1crNFt"
+    """A tracked wallet with enough completed trades to be scorable.
+
+    Owns a namespace rather than a fixed user and address. The previous
+    version deleted table by table in a hand-maintained order before each
+    run; the namespace makes that unnecessary, leaves no residue, and lets
+    two runs proceed without colliding.
+    """
+    ns = await create_namespace()
 
     async with db_module.async_session_factory() as db:
-        # Clean any prior run.
-        w = (await db.execute(
-            select(TrackedWallet).where(TrackedWallet.address == addr)
-        )).scalar_one_or_none()
-        # Delete children before parents — FK constraints are real, and
-        # working around them with CASCADE would hide ordering bugs.
-        await db.execute(delete(PaperOrder).where(PaperOrder.user_id == uid))
-        await db.execute(delete(PaperPosition).where(PaperPosition.user_id == uid))
-        await db.execute(delete(RiskEvent).where(RiskEvent.user_id == uid))
-        await db.execute(delete(TradeIntent).where(TradeIntent.user_id == uid))
-        await db.execute(delete(Decision).where(Decision.user_id == uid))
-        if w:
-            from app.models.transaction import WalletTransaction
-            await db.execute(delete(Signal).where(Signal.wallet_id == w.id))
-            await db.execute(delete(WalletTrade).where(WalletTrade.wallet_id == w.id))
-            await db.execute(
-                delete(WalletTransaction).where(WalletTransaction.wallet_id == w.id)
-            )
-            await db.delete(w)
-        await db.commit()
-
-    async with db_module.async_session_factory() as db:
-        if not (await db.execute(select(User).where(User.id == uid))).scalar_one_or_none():
-            db.add(User(id=uid, email="e2e@test.local", is_active=True))
-            await db.flush()
-
         wallet = TrackedWallet(
-            user_id=uid, address=addr, label="E2E",
+            user_id=ns.user_id, address=ns.wallet_address, label="E2E",
             status=WalletStatus.MONITORING,
             # Explicitly a fixture: the address is valid base58 so the
             # pipeline accepts it, but its trades are seeded and must
@@ -103,9 +84,9 @@ async def wallet_with_history():
         base = datetime.now(timezone.utc) - timedelta(days=30)
         for i in range(30):
             db.add(WalletTrade(
-                wallet_id=wallet.id, wallet_address=addr,
+                wallet_id=wallet.id, wallet_address=ns.wallet_address,
                 token_address=f"Hist{i:038d}", side=TradeSide.BUY,
-                entry_signature=f"hist{i}",
+                entry_signature=ns.signature("hist"),
                 entry_time=base + timedelta(hours=i),
                 entry_price_sol=0.001, entry_amount=1000.0,
                 entry_value_sol=1.0,
@@ -124,38 +105,39 @@ async def wallet_with_history():
         now = datetime.now(timezone.utc)
         for i in range(12):
             db.add(WalletTransaction(
-                wallet_id=wallet.id, wallet_address=addr,
-                signature=f"seed_{uuid.uuid4().hex[:16]}",
+                wallet_id=wallet.id, wallet_address=ns.wallet_address,
+                signature=ns.signature("seed"),
                 slot=100 + i, block_time=now - timedelta(minutes=15 - i),
                 transaction_type=TransactionType.SWAP, is_swap=True,
                 token_in_address=SOL_MINT, token_in_amount=1.0,
-                token_out_address=TOKEN, token_out_amount=1000.0,
+                token_out_address=ns.token_address, token_out_amount=1000.0,
                 value_sol=1.0, success=True, fee_sol=0.000005,
             ))
         await db.flush()
 
-        st = await runtime_state.get_state(db, uid)
+        st = await runtime_state.get_state(db, ns.user_id)
         st.trading_mode = "PAPER"
         st.is_paused = False
         st.emergency_stop_active = False
         await db.commit()
         wid = wallet.id
 
-    yield {"user_id": uid, "wallet_id": wid, "address": addr}
+    yield {
+        "user_id": ns.user_id, "wallet_id": wid,
+        "address": ns.wallet_address, "token": ns.token_address, "ns": ns,
+    }
 
-    async with db_module.async_session_factory() as db:
-        await db.execute(delete(PaperOrder).where(PaperOrder.user_id == uid))
-        await db.execute(delete(PaperPosition).where(PaperPosition.user_id == uid))
-        await db.commit()
+    await destroy_namespace(ns)
 
 
 
 async def _run_buy(ctx, signature, price=0.001, sol=2.0):
     now = datetime.now(timezone.utc)
-    parsed = make_swap(signature, now - timedelta(seconds=2), buy=True, price=price, sol=sol)
+    parsed = make_swap(signature, now - timedelta(seconds=2), ctx["token"],
+                       buy=True, price=price, sol=sol)
     result = LiveEventResult(
         signature=signature, wallet_address=ctx["address"],
-        detected_at=now, token_address=TOKEN, classification="BUY",
+        detected_at=now, token_address=ctx["token"], classification="BUY",
         detection_latency_ms=2000.0,
     )
     async with db_module.async_session_factory() as db:
@@ -244,10 +226,11 @@ class TestExitAndPnL:
 
         sell_sig = "e2e_sell_" + uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc)
-        parsed = make_swap(sell_sig, now, buy=False, price=0.0015, sol=3.0)
+        parsed = make_swap(sell_sig, now, ctx["token"], buy=False,
+                           price=0.0015, sol=3.0)
         result = LiveEventResult(
             signature=sell_sig, wallet_address=ctx["address"],
-            detected_at=now, token_address=TOKEN, classification="SELL",
+            detected_at=now, token_address=ctx["token"], classification="SELL",
         )
 
         async with db_module.async_session_factory() as db:

@@ -27,6 +27,18 @@ written.
 
 `pipeline_traces` has no foreign key to anything, so it is cleaned
 explicitly by `correlation_id`.
+
+`audit_logs` is the one exception to the cascade. Its FK to `users` is
+`NO ACTION`, and deliberately so: the model calls it an "immutable audit
+trail" and its `user_id` is nullable, which is the shape of a record
+meant to outlive the actor it describes. Deleting a production user who
+ever changed trading mode would therefore fail on that constraint — a
+real property of the schema, not a test problem, and not something the
+test suite should paper over by changing the constraint.
+
+So the namespace removes its OWN audit rows explicitly before deleting
+its user. That keeps the production retention semantics intact while
+letting a disposable test user be removed completely.
 """
 
 from __future__ import annotations
@@ -135,6 +147,16 @@ async def destroy_namespace(ns: TestNamespace) -> None:
             )
             await db.commit()
 
+    # audit_logs does not cascade (see the module docstring). Only this
+    # namespace's own rows are removed, by user_id — production audit
+    # retention is untouched.
+    from app.models.system import AuditLog
+
+    async with db_module.async_session_factory() as db:
+        await _allow_slow_cleanup(db)
+        await db.execute(delete(AuditLog).where(AuditLog.user_id == ns.user_id))
+        await db.commit()
+
     # The bulk tables are removed first by their own indexed wallet_id.
     # The user cascade would reach them anyway, but sweeping thousands of
     # rows through a cascade across a ~940ms link exceeds the statement
@@ -173,6 +195,7 @@ async def namespace_is_empty(ns: TestNamespace) -> dict:
 
     from app.models.decision import Decision, RiskEvent, Signal
     from app.models.position import PaperOrder, PaperPosition, TradeIntent
+    from app.models.system import AuditLog
     from app.models.wallet import TrackedWallet
 
     async with db_module.async_session_factory() as db:
@@ -188,6 +211,11 @@ async def namespace_is_empty(ns: TestNamespace) -> dict:
             counts[label] = (await db.execute(
                 select(func.count()).select_from(model).where(col == ns.user_id)
             )).scalar() or 0
+
+        counts["audit_logs"] = (await db.execute(
+            select(func.count()).select_from(AuditLog)
+            .where(AuditLog.user_id == ns.user_id)
+        )).scalar() or 0
 
         counts["signals"] = (await db.execute(
             select(func.count()).select_from(Signal)

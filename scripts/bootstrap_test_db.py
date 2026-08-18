@@ -1,45 +1,52 @@
-"""Bring an empty local test database to the repository's current schema.
+"""Bring the local test database to the repository's current schema.
 
-Why this is not simply `alembic upgrade head`:
+    [--reset] → drop and recreate the database
+              → Base.metadata.create_all()
+              → alembic upgrade head
+              → verify current == heads
+              → verify schema
 
-Migration 0001 says it plainly — "earlier tables were created with
-`create_all`, so this revision is written to be idempotent against a
-database that already has them". Alembic is therefore NOT the authority
-for the base schema in this project; it layers changes on top of a schema
-that `Base.metadata` defines. Revision 0002 has no existence guard, so
-running the chain against a genuinely empty database fails at
-`ALTER TABLE tracked_wallets` — the table nothing ever created.
+Two things about this are worth knowing.
 
-So the test database is built the same way the real one was:
+**The migration chain really is executed.** An earlier version stamped
+head instead, on the assumption that the chain could not run. That was
+wrong, and it cost a real index: migration 0004 creates
+`ix_decisions_wallet_id`, without which deleting a wallet full-scans the
+decisions table — the exact timeout MASTER_STATE records. Stamping
+skipped it silently. Verified below, so a regression cannot recur.
 
-1. `Base.metadata.create_all()` — the models define the schema.
-2. `alembic stamp head` — record that the schema is current, because the
-   migrations' changes are already present in the models.
-
-The schema is then verified against what the migration chain claims to
-add, so a drift between models and migrations shows up here rather than
-as a mystery failure inside a test.
+**create_all comes first, and must.** Migration 0001 says earlier tables
+were created with `create_all`, so the chain assumes that schema exists;
+0002 has no existence guard and fails on a genuinely empty database.
+Running create_all first reproduces how the real database was built, and
+the migrations are idempotent against it — proven by executing all seven.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import os
 import sys
+from urllib.parse import urlsplit, urlunsplit
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
+from sqlalchemy import text  # noqa: E402
 from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 
 from app.models.base import Base  # noqa: E402
 import app.models  # noqa: F401,E402  (registers every table on Base)
-from tests.database import redact, resolve_test_database_url  # noqa: E402
+from tests.database import (  # noqa: E402
+    assert_safe_for_tests, parse_host, redact, resolve_test_database_url,
+)
 
-#: Columns each migration adds. Verified after create_all so a divergence
-#: between the models and the migration chain is caught immediately.
-EXPECTED_AFTER_MIGRATIONS = {
+#: Columns each migration adds. Verified after the chain runs, so a
+#: divergence between the models and the migrations is caught here rather
+#: than as a mystery failure inside a test.
+EXPECTED_COLUMNS = {
     "tracked_wallets": ["wallet_type", "history_complete"],
     "backtest_runs": ["initial_capital_sol"],
     "paper_orders": ["correlation_id"],
@@ -54,6 +61,50 @@ EXPECTED_AFTER_MIGRATIONS = {
     ],
 }
 
+#: Indexes created by migrations rather than by the models. These are the
+#: ones a stamp would silently skip.
+EXPECTED_INDEXES = {
+    "decisions": ["ix_decisions_wallet_id"],
+}
+
+
+def _admin_url(url: str) -> tuple:
+    """(url pointing at the `postgres` maintenance db, target db name).
+
+    A database cannot be dropped while you are connected to it.
+    """
+    parts = urlsplit(url)
+    target = parts.path.lstrip("/")
+    return urlunsplit(parts._replace(path="/postgres")), target
+
+
+async def _reset(url: str) -> None:
+    """Drop and recreate the test database.
+
+    Guarantees a full regression starts from an identical schema with no
+    residue from the previous run. Safe because this database is
+    disposable by construction — the guard above has already refused
+    anything that is not a known local host, and the container's storage
+    is tmpfs.
+
+    No constraint is disabled and nothing is truncated: the database is
+    simply replaced.
+    """
+    admin_url, target = _admin_url(url)
+    engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with engine.connect() as conn:
+            # Existing sessions would block the DROP. Terminate them
+            # explicitly rather than waiting for a lock that never clears.
+            await conn.execute(text(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = :d AND pid <> pg_backend_pid()"
+            ), {"d": target})
+            await conn.execute(text(f'DROP DATABASE IF EXISTS "{target}"'))
+            await conn.execute(text(f'CREATE DATABASE "{target}"'))
+    finally:
+        await engine.dispose()
+
 
 async def _create_schema(url: str) -> None:
     engine = create_async_engine(url)
@@ -65,33 +116,52 @@ async def _create_schema(url: str) -> None:
 
 
 async def _verify(url: str) -> list:
-    from sqlalchemy import text
-
     problems = []
     engine = create_async_engine(url)
     try:
         async with engine.connect() as conn:
-            for table, columns in EXPECTED_AFTER_MIGRATIONS.items():
-                present = {
-                    r[0] for r in (await conn.execute(text(
-                        "SELECT column_name FROM information_schema.columns "
-                        "WHERE table_name = :t"
-                    ), {"t": table})).fetchall()
-                }
+            for table, columns in EXPECTED_COLUMNS.items():
+                present = {r[0] for r in (await conn.execute(text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = :t"
+                ), {"t": table})).fetchall()}
                 if not present:
                     problems.append(f"table {table} missing entirely")
                     continue
                 for column in columns:
                     if column not in present:
                         problems.append(f"{table}.{column} missing")
+
+            for table, indexes in EXPECTED_INDEXES.items():
+                present = {r[0] for r in (await conn.execute(text(
+                    "SELECT indexname FROM pg_indexes WHERE tablename = :t"
+                ), {"t": table})).fetchall()}
+                for index in indexes:
+                    if index not in present:
+                        problems.append(
+                            f"index {index} missing — the migration chain did "
+                            f"not run (a stamp would leave exactly this gap)"
+                        )
     finally:
         await engine.dispose()
     return problems
 
 
 def main() -> int:
-    url = resolve_test_database_url()          # refuses anything remote
-    print(f"bootstrap target: {redact(url)}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--reset", action="store_true",
+        help="drop and recreate the database first (deterministic start)",
+    )
+    args = parser.parse_args()
+
+    url = resolve_test_database_url()   # refuses anything non-local
+    assert_safe_for_tests(url)          # explicit, in case of future callers
+    print(f"target: {redact(url)}  host={parse_host(url)}")
+
+    if args.reset:
+        asyncio.run(_reset(url))
+        print("database dropped and recreated")
 
     asyncio.run(_create_schema(url))
     print("schema created from Base.metadata")
@@ -99,19 +169,18 @@ def main() -> int:
     backend = os.path.join(os.path.dirname(__file__), "..", "backend")
     cfg = Config(os.path.join(backend, "alembic.ini"))
     cfg.set_main_option("script_location", os.path.join(backend, "app/migrations"))
-    # env.py reads DATABASE_URL from the environment.
-    os.environ["DATABASE_URL"] = url
-    command.stamp(cfg, "head")
-    print("alembic stamped at head")
+    os.environ["DATABASE_URL"] = url          # env.py reads this
+    command.upgrade(cfg, "head")              # the chain actually runs
+    print("alembic upgrade head complete")
 
     problems = asyncio.run(_verify(url))
     if problems:
         print("SCHEMA VERIFICATION FAILED:", file=sys.stderr)
-        for p in problems:
-            print(f"  - {p}", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
         return 1
-    print(f"schema verified: {len(EXPECTED_AFTER_MIGRATIONS)} tables carry "
-          f"every column the migration chain adds")
+    print(f"schema verified: {len(EXPECTED_COLUMNS)} tables, "
+          f"{sum(len(v) for v in EXPECTED_INDEXES.values())} migration-only index(es)")
     return 0
 
 

@@ -22,10 +22,23 @@ from app.services.wallets.lifecycle import (
     remove_from_tracking,
 )
 from app.services.wallets.provenance import SYNTHETIC, effective_type
+from tests.integration.namespace import create_namespace, destroy_namespace
 
 pytestmark = pytest.mark.asyncio
 
-DEFAULT_USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
+# Each test owns a namespace, so no user, wallet or address is shared
+# between tests. This file previously hung every wallet off the singleton
+# tenant (00000000-...-000000000001), which left that user behind after
+# every run and made concurrent execution unsafe. The singleton is not
+# what these tests are about — they exercise wallet lifecycle, and the
+# owning user is incidental.
+
+
+@pytest.fixture
+async def ns():
+    namespace = await create_namespace()
+    yield namespace
+    await destroy_namespace(namespace)
 
 # Structurally valid base58 addresses reserved for these tests. They are
 # real-shaped so provenance classifies them REAL; the tests that need a
@@ -57,19 +70,11 @@ def _unique_address() -> str:
     return out
 
 
-async def _make_wallet(db, *, status=WalletStatus.MONITORING,
+async def _make_wallet(db, user_id, *, status=WalletStatus.MONITORING,
                        wallet_type=None, trades=0) -> TrackedWallet:
-    from app.models.user import User
-
-    if not (await db.execute(
-        select(User).where(User.id == DEFAULT_USER_ID)
-    )).scalar_one_or_none():
-        db.add(User(id=DEFAULT_USER_ID,
-                    email="default@wallet-autopilot.local", is_active=True))
-        await db.flush()
-
+    """A wallet owned by the calling test's namespace user."""
     wallet = TrackedWallet(
-        user_id=DEFAULT_USER_ID,
+        user_id=user_id,
         address=_unique_address(),
         label="g1-removal-test",
         status=status,
@@ -116,9 +121,9 @@ async def _cleanup(wallet_id):
 
 
 class TestRemoveFromTracking:
-    async def test_removal_deactivates_and_retains_history(self):
+    async def test_removal_deactivates_and_retains_history(self, ns):
         async with db_module.async_session_factory() as db:
-            wallet = await _make_wallet(db, trades=3)
+            wallet = await _make_wallet(db, ns.user_id, trades=3)
             wid = wallet.id
         try:
             async with db_module.async_session_factory() as db:
@@ -147,10 +152,10 @@ class TestRemoveFromTracking:
         finally:
             await _cleanup(wid)
 
-    async def test_removed_wallet_is_absent_from_active_query(self):
+    async def test_removed_wallet_is_absent_from_active_query(self, ns):
         """The actual reported symptom: it stayed in the list."""
         async with db_module.async_session_factory() as db:
-            wallet = await _make_wallet(db)
+            wallet = await _make_wallet(db, ns.user_id)
             wid = wallet.id
         try:
             async with db_module.async_session_factory() as db:
@@ -163,7 +168,7 @@ class TestRemoveFromTracking:
             async with db_module.async_session_factory() as db:
                 active_ids = set((await db.execute(
                     select(TrackedWallet.id).where(
-                        TrackedWallet.user_id == DEFAULT_USER_ID,
+                        TrackedWallet.user_id == ns.user_id,
                         TrackedWallet.is_active == True,  # noqa: E712
                     )
                 )).scalars().all())
@@ -171,9 +176,9 @@ class TestRemoveFromTracking:
         finally:
             await _cleanup(wid)
 
-    async def test_removal_is_idempotent(self):
+    async def test_removal_is_idempotent(self, ns):
         async with db_module.async_session_factory() as db:
-            wallet = await _make_wallet(db)
+            wallet = await _make_wallet(db, ns.user_id)
             wid = wallet.id
         try:
             for _ in range(3):
@@ -193,9 +198,9 @@ class TestRemoveFromTracking:
         finally:
             await _cleanup(wid)
 
-    async def test_non_monitored_wallet_skips_unsubscribe(self):
+    async def test_non_monitored_wallet_skips_unsubscribe(self, ns):
         async with db_module.async_session_factory() as db:
-            wallet = await _make_wallet(db, status=WalletStatus.DISABLED)
+            wallet = await _make_wallet(db, ns.user_id, status=WalletStatus.DISABLED)
             wid = wallet.id
         try:
             async with db_module.async_session_factory() as db:
@@ -212,9 +217,9 @@ class TestRemoveFromTracking:
 
 
 class TestPurge:
-    async def test_purge_deletes_wallet_and_cascades_trades(self):
+    async def test_purge_deletes_wallet_and_cascades_trades(self, ns):
         async with db_module.async_session_factory() as db:
-            wallet = await _make_wallet(db, trades=4)
+            wallet = await _make_wallet(db, ns.user_id, trades=4)
             wid = wallet.id
 
         async with db_module.async_session_factory() as db:
@@ -239,9 +244,9 @@ class TestPurge:
             )).scalar()
             assert orphan_trades == 0, "cascade left orphaned trade rows"
 
-    async def test_purge_stays_purged_in_a_new_session(self):
+    async def test_purge_stays_purged_in_a_new_session(self, ns):
         async with db_module.async_session_factory() as db:
-            wallet = await _make_wallet(db, trades=1)
+            wallet = await _make_wallet(db, ns.user_id, trades=1)
             wid = wallet.id
 
         async with db_module.async_session_factory() as db:
@@ -258,9 +263,9 @@ class TestPurge:
 
 
 class TestProvenanceQueries:
-    async def test_marked_fixture_is_found_as_non_evidence(self):
+    async def test_marked_fixture_is_found_as_non_evidence(self, ns):
         async with db_module.async_session_factory() as db:
-            wallet = await _make_wallet(db, wallet_type="FIXTURE")
+            wallet = await _make_wallet(db, ns.user_id, wallet_type="FIXTURE")
             wid = wallet.id
         try:
             async with db_module.async_session_factory() as db:
@@ -269,9 +274,9 @@ class TestProvenanceQueries:
         finally:
             await _cleanup(wid)
 
-    async def test_real_wallet_is_not_listed_as_non_evidence(self):
+    async def test_real_wallet_is_not_listed_as_non_evidence(self, ns):
         async with db_module.async_session_factory() as db:
-            wallet = await _make_wallet(db)
+            wallet = await _make_wallet(db, ns.user_id)
             wid = wallet.id
         try:
             async with db_module.async_session_factory() as db:
@@ -280,17 +285,13 @@ class TestProvenanceQueries:
         finally:
             await _cleanup(wid)
 
-    async def test_orphan_discovery_finds_other_user_rows(self):
+    async def test_orphan_discovery_finds_other_user_rows(self, ns):
         """Rows owned by another user are unreachable from the user API."""
-        other_user = uuid.UUID("00000000-0000-0000-0000-0000000000f1")
+        # A genuinely separate tenant, created and destroyed here rather
+        # than left behind under a fixed id.
+        other = await create_namespace()
+        other_user = other.user_id
         async with db_module.async_session_factory() as db:
-            from app.models.user import User
-            if not (await db.execute(
-                select(User).where(User.id == other_user)
-            )).scalar_one_or_none():
-                db.add(User(id=other_user, email="g1-orphan@test.local",
-                            is_active=True))
-                await db.flush()
             w = TrackedWallet(
                 user_id=other_user, address=_unique_address(),
                 label="g1-orphan", status=WalletStatus.DISABLED,
@@ -303,7 +304,8 @@ class TestProvenanceQueries:
             await db.commit()
         try:
             async with db_module.async_session_factory() as db:
-                orphans = await find_orphaned_wallets(db, DEFAULT_USER_ID)
+                orphans = await find_orphaned_wallets(db, ns.user_id)
                 assert wid in {o.id for o in orphans}
         finally:
             await _cleanup(wid)
+            await destroy_namespace(other)
