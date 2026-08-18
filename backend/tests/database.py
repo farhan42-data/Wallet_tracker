@@ -75,20 +75,27 @@ APPROVED_REMOTE_MUTATING_TESTS = frozenset()
 #: entirely.
 ACCEPTANCE_SUITE_DIR = "tests/acceptance"
 
-#: Exact hostnames permitted for the test database. An allowlist, matched
-#: whole and case-insensitively — never a substring test.
+#: The COMPLETE endpoints the suite may use, as (host, port, database).
 #:
-#: `db` and `test-db` are the Docker Compose service names, needed only
-#: when pytest itself runs inside the compose network. They are DNS names
-#: private to that network and cannot resolve to a public host from
-#: outside it.
-ALLOWED_TEST_HOSTS = frozenset({
-    "localhost",
-    "127.0.0.1",
-    "::1",
-    "db",
-    "test-db",
+#: A host allowlist alone is not enough. The bootstrap runs DROP DATABASE,
+#: and the development database lives on the same loopback interface at
+#: 127.0.0.1:5432/wallet_autopilot — trusting "any local host" put a
+#: developer's own working data one environment variable away from being
+#: dropped. The port and database name are part of the identity.
+#:
+#: `test-db:5432` is the Docker Compose service name, reachable only from
+#: inside that compose network, for running pytest in a container. The
+#: development service (`db`) is deliberately absent.
+APPROVED_LOCAL_ENDPOINTS = frozenset({
+    ("127.0.0.1", 5433, "wallet_autopilot_test"),
+    ("localhost", 5433, "wallet_autopilot_test"),
+    ("::1", 5433, "wallet_autopilot_test"),
+    ("test-db", 5432, "wallet_autopilot_test"),
 })
+
+#: Hostnames appearing in an approved endpoint. Derived, never widened
+#: independently of the endpoint list.
+ALLOWED_TEST_HOSTS = frozenset(host for host, _, _ in APPROVED_LOCAL_ENDPOINTS)
 
 #: Drivers the suite supports. PostgreSQL semantics are load-bearing here
 #: (constraints, cascades, JSONB), so SQLite is not an option.
@@ -188,6 +195,38 @@ def redact(url: str) -> str:
     return url
 
 
+def parse_endpoint(url: str) -> tuple:
+    """(host, port, database) for a URL, or raise if it is malformed.
+
+    Fails closed. A URL with no explicit port is refused rather than
+    defaulted to 5432, because the default is the DEVELOPMENT database's
+    port and guessing it would be the wrong guess.
+    """
+    host = parse_host(url)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise UnsafeTestDatabase(
+            f"Malformed port in database URL ({exc}): {redact(url)}"
+        ) from exc
+
+    if port is None:
+        raise UnsafeTestDatabase(
+            f"Database URL has no explicit port: {redact(url)}\n"
+            "The port is part of the endpoint's identity — the development "
+            "database is on the same host at a different port — so it must "
+            "be stated rather than assumed."
+        )
+
+    database = urlsplit(url).path.lstrip("/")
+    if not database:
+        raise UnsafeTestDatabase(
+            f"Database URL names no database: {redact(url)}"
+        )
+    return host, port, database
+
+
 def parse_host(url: str) -> str:
     """The URL's actual hostname, or raise if the URL is malformed.
 
@@ -241,7 +280,17 @@ def resolve_test_database_url() -> str:
     """
     if acceptance_mode():
         from app.core.config import settings
-        return settings.DATABASE_URL
+
+        url = settings.DATABASE_URL
+        # Enforced HERE, not in scripts/test-supabase.sh. A direct
+        # `WALLET_AUTOPILOT_ACCEPTANCE=1 pytest tests/acceptance/...`
+        # never runs the script, so leaving identity to the shell left the
+        # real invariant unguarded. The script keeps its own check as a
+        # second line of defence, but this is the authoritative one: no
+        # connection is opened before the target is proven to be the
+        # configured Supabase project.
+        assert_is_intended_supabase(url, settings.SUPABASE_URL)
+        return url
 
     url = os.getenv(ENV_VAR) or DEFAULT_TEST_DATABASE_URL
     assert_safe_for_tests(url)
@@ -266,21 +315,25 @@ def assert_safe_for_tests(url: str) -> None:
             "is not a substitute."
         )
 
-    host = parse_host(url)          # raises on anything malformed
+    endpoint = parse_endpoint(url)      # raises on anything malformed
 
-    if host in ALLOWED_TEST_HOSTS or _is_loopback_address(host):
+    if endpoint in APPROVED_LOCAL_ENDPOINTS:
         return
 
+    host, port, database = endpoint
+    approved = "\n  ".join(
+        f"{h}:{p}/{d}" for h, p, d in sorted(APPROVED_LOCAL_ENDPOINTS)
+    )
     raise UnsafeTestDatabase(
-        f"Refusing to run the test suite against host {host!r}: "
-        f"{redact(url)}\n"
-        "Ordinary tests must run against local PostgreSQL. The suite issues "
-        "real DELETE statements through its namespace teardown, so a "
-        "non-local host is refused rather than redirected.\n"
-        f"Permitted hosts: {', '.join(sorted(ALLOWED_TEST_HOSTS))}\n"
-        "Start the local database with:\n"
-        "  docker compose -f docker-compose.test.yml up -d\n"
-        f"or set {ENV_VAR} to a local URL.\n"
+        f"Refusing to run the test suite against {host}:{port}/{database}\n\n"
+        "The suite issues real DELETE statements through its namespace "
+        "teardown, and the bootstrap runs DROP DATABASE. A loopback address "
+        "is not sufficient proof of a safe target: the DEVELOPMENT database "
+        "is on the same interface at 127.0.0.1:5432/wallet_autopilot, and "
+        "dropping it would destroy a developer's own data.\n\n"
+        f"Approved endpoints:\n  {approved}\n\n"
+        "Start the local test database with:\n"
+        "  docker compose -f docker-compose.test.yml up -d\n\n"
         "Remote acceptance testing has its own path: scripts/test-supabase.sh"
     )
 
@@ -288,8 +341,8 @@ def assert_safe_for_tests(url: str) -> None:
 def is_remote_url(url: str) -> bool:
     """True when the URL names a host that is definitely not local.
 
-    Used by the acceptance script to confirm it really is pointed at the
-    remote environment before it claims to have tested it.
+    Used by the acceptance path to confirm it really is pointed at the
+    remote environment before claiming to have tested it.
     """
     host = parse_host(url)
     return host not in ALLOWED_TEST_HOSTS and not _is_loopback_address(host)
@@ -429,12 +482,11 @@ def assert_is_intended_supabase(database_url: str, supabase_url) -> str:
 # alone would turn a malformed name into a valid-but-wrong target rather
 # than a refusal.
 
-#: Names the bootstrap may create or drop. An allowlist, because there is
-#: no legitimate reason for this to be open-ended.
-ALLOWED_TEST_DB_NAMES = frozenset({
-    "wallet_autopilot_test",
-    "migchain_probe",          # documented throwaway used to verify migrations
-})
+#: Names the bootstrap may create or drop. Derived from the approved
+#: endpoints so the two can never disagree.
+ALLOWED_TEST_DB_NAMES = frozenset(
+    database for _, _, database in APPROVED_LOCAL_ENDPOINTS
+)
 
 _IDENTIFIER = __import__("re").compile(r"^[a-z_][a-z0-9_]{0,62}$")
 

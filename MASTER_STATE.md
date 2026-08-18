@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **794 collected, 794 passed, 0 skipped, 0 failed, 0 errors, exit 0, 31.85s** (2026-08-18 19:44:57–19:45:32 PKT) — repeated from a second reset database: 794 passed, 31.72s, exit 0, zero residue both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **831 collected, 831 passed, 0 skipped, 0 failed, 0 errors, exit 0, 35.19s** (2026-08-18 20:07:42–20:08:20 PKT) — repeated from a second reset database: 831 passed, 35.50s, exit 0, zero residue both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,13 +108,13 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 794/794, 0 failed, 0 errors, exit 0, **31.85s**; repeated **31.72s**, zero residue both times |
+| Current-tree local full regression | **PASS** — 831/831, 0 failed, 0 errors, exit 0, **35.19s**; repeated **35.50s**, zero residue both times; clean under `-W error::DeprecationWarning` |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 194.7ms, host-bound project identity verified, remote at `0007_trace_notes` |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 168.5ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes` |
 | Latest commit | see GIT below |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -154,12 +154,46 @@ a foreign host, `supabase.co.attacker.net`, a different project on a real
 Supabase host, and any malformed URL. The check reads no secret and
 prints none.
 
-The destructive bootstrap validates **both** the host and the database
-identifier inside the function every `DROP DATABASE` passes through, so
-the guarantee survives a caller that bypasses the shell script. `local`
-means **loopback only** — never RFC1918, since a staging database on the
-developer's LAN is not a test database; a regression fails if that is
-ever broadened.
+**The Python layer is authoritative, not the shell scripts.** Identity is
+validated inside `resolve_test_database_url`, so a direct
+`WALLET_AUTOPILOT_ACCEPTANCE=1 pytest tests/acceptance/...` — which never
+runs `test-supabase.sh` — is checked too. Proven by real pytest
+subprocess runs: a foreign remote host, a different Supabase project, the
+right reference on a foreign host, an arbitrary remote database, a local
+database and a malformed URL are each refused with `WrongRemoteTarget`
+**before any connection is opened**. The script keeps its own check as a
+second line of defence.
+
+**The local boundary is the COMPLETE endpoint** — host, port and database
+together — held as an allowlist:
+
+| Approved | |
+|---|---|
+| `127.0.0.1:5433/wallet_autopilot_test` | host machine |
+| `localhost:5433/wallet_autopilot_test` | host machine |
+| `[::1]:5433/wallet_autopilot_test` | host machine |
+| `test-db:5432/wallet_autopilot_test` | inside the compose network |
+
+A loopback address alone was not sufficient proof: the **development**
+database sits on the same interface at `127.0.0.1:5432/wallet_autopilot`,
+so trusting "any local host" left a developer's own data one environment
+variable away from `DROP DATABASE`. Now refused: the development database,
+any other port, any other database name, `db:5432` (the development
+compose service), other loopback addresses such as `127.0.0.5`, and a URL
+with no explicit port — defaulting would land on 5432. `_reset()` itself
+enforces this, verified by replacing the engine factory with a landmine
+and asserting no connection is opened for six unsafe endpoints.
+
+**What the pooler check proves, precisely.** A `*.pooler.supabase.com`
+hostname does not encode a project — every project in a region shares it.
+Identity rests on two facts together: the host is one Supabase itself
+serves, so the endpoint is under Supabase's control rather than an
+arbitrary operator's; and the DSN authenticates as `postgres.<ref>`,
+which is how the pooler routes to a project. That is **routing identity,
+not authentication** — it does not prove the credential is valid or that
+the project belongs to this account. The direct form
+`db.<ref>.supabase.co` is stronger and is also accepted. No stronger
+binding exists in the current configuration, and none was invented.
 
 `tests/database.py` **refuses** to run the suite against anything remote
 rather than silently redirecting it — the namespace teardown issues real

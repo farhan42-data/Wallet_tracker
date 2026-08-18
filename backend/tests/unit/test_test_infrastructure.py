@@ -42,12 +42,21 @@ D = "postgresql+asyncpg"
 
 
 class TestLocalUrlsAreAccepted:
-    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "db", "test-db"])
-    def test_known_local_hosts_pass(self, host):
-        assert_safe_for_tests(f"{D}://postgres:postgres@{host}:5433/wallet_autopilot_test")
+    @pytest.mark.parametrize("host,port", [
+        ("127.0.0.1", 5433), ("localhost", 5433), ("test-db", 5432),
+    ])
+    def test_approved_endpoints_pass(self, host, port):
+        assert_safe_for_tests(
+            f"{D}://postgres:postgres@{host}:{port}/wallet_autopilot_test"
+        )
 
     def test_ipv6_loopback_passes(self):
         assert_safe_for_tests(f"{D}://postgres:postgres@[::1]:5433/wallet_autopilot_test")
+
+    def test_the_development_service_host_is_not_approved(self):
+        """`db` is the DEVELOPMENT compose service. It must never qualify."""
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(f"{D}://postgres:postgres@db:5432/wallet_autopilot")
 
     def test_the_default_is_itself_safe(self):
         """The shipped default must satisfy the guard that protects it."""
@@ -155,8 +164,17 @@ class TestRedaction:
 
 class TestResolution:
     def test_env_var_overrides_the_default(self, monkeypatch):
-        monkeypatch.setenv(ENV_VAR, f"{D}://postgres:postgres@localhost:5433/other")
-        assert resolve_test_database_url().endswith("/other")
+        approved = f"{D}://postgres:postgres@localhost:5433/wallet_autopilot_test"
+        monkeypatch.setenv(ENV_VAR, approved)
+        assert resolve_test_database_url() == approved
+
+    def test_env_var_cannot_redirect_to_an_unapproved_endpoint(self, monkeypatch):
+        """The P0-B attack: point the suite at the development database."""
+        monkeypatch.setenv(
+            ENV_VAR, f"{D}://postgres:postgres@127.0.0.1:5432/wallet_autopilot"
+        )
+        with pytest.raises(UnsafeTestDatabase):
+            resolve_test_database_url()
 
     def test_a_remote_env_var_is_refused_not_used(self, monkeypatch):
         """The failure mode this whole module exists to prevent."""
@@ -326,9 +344,18 @@ class TestMutationAuthorisesACategoryNotArbitraryPaths:
 class TestLoopbackTrustBoundary:
     """P1-5: local means LOOPBACK, and must not quietly grow."""
 
-    @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.5", "::1"])
-    def test_loopback_is_local(self, host):
-        assert_safe_for_tests(f"{D}://postgres:postgres@{_bracket(host)}:5433/x")
+    @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+    def test_approved_loopback_endpoints_pass(self, host):
+        assert_safe_for_tests(
+            f"{D}://postgres:postgres@{_bracket(host)}:5433/wallet_autopilot_test"
+        )
+
+    def test_other_loopback_addresses_are_not_approved(self):
+        """Loopback is necessary but not sufficient — the endpoint decides."""
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(
+                f"{D}://postgres:postgres@127.0.0.5:5433/wallet_autopilot_test"
+            )
 
     @pytest.mark.parametrize("host", [
         "10.0.0.5", "192.168.1.10", "172.16.4.2", "169.254.1.1",
@@ -340,11 +367,15 @@ class TestLoopbackTrustBoundary:
         fails — which is the point.
         """
         with pytest.raises(UnsafeTestDatabase):
-            assert_safe_for_tests(f"{D}://postgres:postgres@{host}:5432/x")
+            assert_safe_for_tests(
+                f"{D}://postgres:postgres@{host}:5433/wallet_autopilot_test"
+            )
 
     def test_public_addresses_are_not_local(self):
         with pytest.raises(UnsafeTestDatabase):
-            assert_safe_for_tests(f"{D}://postgres:postgres@8.8.8.8:5432/x")
+            assert_safe_for_tests(
+                f"{D}://postgres:postgres@8.8.8.8:5433/wallet_autopilot_test"
+            )
 
 
 class TestTheHookIsActuallyWired:
@@ -534,7 +565,7 @@ class TestDatabaseNameValidation:
         spec.loader.exec_module(module)
 
         hostile = f"{D}://postgres:postgres@127.0.0.1:5433/evil; DROP DATABASE x"
-        with pytest.raises(UnsafeDatabaseName):
+        with pytest.raises((UnsafeDatabaseName, UnsafeTestDatabase)):
             module._admin_url(hostile)
 
         admin, target = module._admin_url(DEFAULT_TEST_DATABASE_URL)
@@ -672,7 +703,7 @@ class TestBootstrapRefusesRemoteDestruction:
     def test_a_local_url_with_a_forbidden_database_is_refused(self):
         """Right host, wrong database — postgres itself must not be dropped."""
         module = self._module()
-        with pytest.raises(UnsafeDatabaseName):
+        with pytest.raises((UnsafeDatabaseName, UnsafeTestDatabase)):
             module._admin_url(f"{D}://postgres:postgres@127.0.0.1:5433/postgres")
 
     def test_the_intended_local_target_is_accepted(self):
@@ -723,3 +754,251 @@ class TestSuiteRemainsWarningFree:
                 os.path.dirname(os.path.abspath(__file__)))),
         )
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+class TestPythonIsAuthoritativeForRemoteIdentity:
+    """P0-A: the identity check cannot live only in the shell script.
+
+        WALLET_AUTOPILOT_ACCEPTANCE=1 pytest tests/acceptance/...
+
+    never runs scripts/test-supabase.sh, so leaving identity to the shell
+    left the real invariant unguarded. `resolve_test_database_url` now
+    validates before returning, and no connection is opened until it does.
+
+    The invariant: no direct pytest invocation may reach a remote database
+    without passing the intended-Supabase identity check.
+    """
+
+    ACCEPTANCE_FILE = "tests/acceptance/test_remote_readonly.py"
+
+    @staticmethod
+    def _run_pytest(database_url):
+        """A REAL pytest run — the fixture, and the check, actually fire."""
+        import subprocess
+        import sys
+
+        env = dict(os.environ)
+        env["WALLET_AUTOPILOT_ACCEPTANCE"] = "1"
+        env["DATABASE_URL"] = database_url
+        env.pop("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", None)
+        return subprocess.run(
+            [sys.executable, "-m", "pytest",
+             TestPythonIsAuthoritativeForRemoteIdentity.ACCEPTANCE_FILE,
+             "-q", "-x", "-p", "no:cacheprovider"],
+            capture_output=True, text=True, env=env, timeout=180,
+            cwd=os.path.dirname(os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__)))),
+        )
+
+    @pytest.mark.parametrize("label,url", [
+        ("foreign remote postgres",
+         f"{D}://postgres:pw@prod.example.com:5432/postgres"),
+        ("wrong supabase project",
+         f"{D}://postgres.zzzzzzzzzzzzzzzzzzzz:pw"
+         "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres"),
+        ("right reference, foreign host",
+         f"{D}://postgres.abcdefghijklmnopqrst:pw@evil.example.com:5432/postgres"),
+        ("arbitrary remote database",
+         f"{D}://u:pw@db.someoneelse.example.org:5432/prod"),
+        ("a local database",
+         "postgresql+asyncpg://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test"),
+    ])
+    def test_direct_pytest_refuses_unintended_targets(self, label, url):
+        result = self._run_pytest(url)
+        assert result.returncode != 0, (
+            f"acceptance mode accepted {label} through a direct pytest run"
+        )
+        combined = result.stdout + result.stderr
+        assert "WrongRemoteTarget" in combined, combined[-800:]
+
+    def test_a_malformed_url_is_refused(self):
+        result = self._run_pytest("not-a-url")
+        assert result.returncode != 0
+
+    def test_the_check_runs_before_any_connection(self, monkeypatch):
+        """No engine is created for an unintended target."""
+        import tests.database as database_module
+
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+
+        class FakeSettings:
+            DATABASE_URL = f"{D}://postgres:pw@prod.example.com:5432/postgres"
+            SUPABASE_URL = "https://abcdefghijklmnopqrst.supabase.co"
+
+        import app.core.config as config_module
+        monkeypatch.setattr(config_module, "settings", FakeSettings)
+
+        with pytest.raises(WrongRemoteTarget):
+            database_module.resolve_test_database_url()
+
+
+class TestPoolerIdentitySemantics:
+    """P1-C: state precisely what the pooler check does and does not prove.
+
+    A `*.pooler.supabase.com` hostname does NOT encode the project — every
+    project in a region shares it. Identity therefore rests on two facts
+    together:
+
+    1. the host is one Supabase itself serves, so the endpoint is under
+       Supabase's control rather than an arbitrary operator's; and
+    2. the DSN authenticates as `postgres.<ref>`, which is how Supabase's
+       pooler routes a connection to a specific project.
+
+    What this proves: a connection through the pooler reaches the named
+    project, and nobody else's server can impersonate it, because the
+    hostname is Supabase's.
+
+    What it does NOT prove: that the credential is valid, or that the
+    project belongs to this account. It is routing identity, not
+    authentication. The direct form `db.<ref>.supabase.co` is stronger —
+    the project is in the hostname — and is accepted too.
+
+    No stronger binding exists in the current configuration: only
+    SUPABASE_URL, the anon key and the DSN are configured, and neither key
+    is read here.
+    """
+
+    SUPABASE_URL = "https://abcdefghijklmnopqrst.supabase.co"
+    REF = "abcdefghijklmnopqrst"
+    POOLER = "aws-0-ap-northeast-1.pooler.supabase.com"
+
+    def test_genuine_pooler_host_with_intended_reference(self):
+        url = f"{D}://postgres.{self.REF}:pw@{self.POOLER}:5432/postgres"
+        assert assert_is_intended_supabase(url, self.SUPABASE_URL) == self.REF
+
+    def test_a_different_region_pooler_is_still_accepted(self):
+        """The region is not part of project identity; the reference is."""
+        url = f"{D}://postgres.{self.REF}:pw@aws-1-eu-west-2.pooler.supabase.com:5432/postgres"
+        assert assert_is_intended_supabase(url, self.SUPABASE_URL) == self.REF
+
+    def test_pooler_host_with_mismatched_username_reference(self):
+        url = f"{D}://postgres.zzzzzzzzzzzzzzzzzzzz:pw@{self.POOLER}:5432/postgres"
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(url, self.SUPABASE_URL)
+
+    def test_pooler_host_with_a_malformed_username(self):
+        """No `postgres.<ref>` form means no project can be identified."""
+        url = f"{D}://postgres:pw@{self.POOLER}:5432/postgres"
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(url, self.SUPABASE_URL)
+
+    def test_foreign_host_with_matching_username_reference(self):
+        """The case the host binding exists for: routing identity is
+        meaningless if the host is not Supabase's."""
+        url = f"{D}://postgres.{self.REF}:pw@pooler.attacker.net:5432/postgres"
+        with pytest.raises(WrongRemoteTarget):
+            assert_is_intended_supabase(url, self.SUPABASE_URL)
+
+    def test_direct_host_binds_the_project_in_the_hostname(self):
+        """Stronger than the pooler form, and accepted."""
+        url = f"{D}://postgres:pw@db.{self.REF}.supabase.co:5432/postgres"
+        assert assert_is_intended_supabase(url, self.SUPABASE_URL) == self.REF
+
+
+class TestApprovedLocalEndpoints:
+    """P0-B: the complete endpoint is the identity, not just the host."""
+
+    @pytest.mark.parametrize("endpoint", [
+        "localhost:5432/wallet_autopilot",
+        "localhost:5432/wallet_autopilot_test",
+        "127.0.0.1:5432/wallet_autopilot",
+        "127.0.0.1:5434/wallet_autopilot_test",
+        "127.0.0.1:5433/wallet_autopilot",
+        "127.0.0.1:5433/arbitrary_db",
+        "[::1]:5432/wallet_autopilot",
+        "127.0.0.1:5433/postgres",
+        "test-db:5433/wallet_autopilot_test",
+        "db:5432/wallet_autopilot_test",
+    ])
+    def test_unapproved_endpoints_are_refused(self, endpoint):
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(f"{D}://postgres:postgres@{endpoint}")
+
+    @pytest.mark.parametrize("endpoint", [
+        "127.0.0.1:5433/wallet_autopilot_test",
+        "localhost:5433/wallet_autopilot_test",
+        "[::1]:5433/wallet_autopilot_test",
+        "test-db:5432/wallet_autopilot_test",
+    ])
+    def test_approved_endpoints_pass(self, endpoint):
+        assert_safe_for_tests(f"{D}://postgres:postgres@{endpoint}")
+
+    def test_a_missing_port_is_refused_not_defaulted(self):
+        """Defaulting would land on 5432 — the development database."""
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(
+                f"{D}://postgres:postgres@127.0.0.1/wallet_autopilot_test"
+            )
+
+    def test_the_development_database_is_the_motivating_case(self):
+        """Explicit: the dev DB must never be reachable by the suite."""
+        with pytest.raises(UnsafeTestDatabase) as caught:
+            assert_safe_for_tests(
+                f"{D}://postgres:postgres@127.0.0.1:5432/wallet_autopilot"
+            )
+        assert "DEVELOPMENT" in str(caught.value)
+
+    def test_allowlists_stay_consistent(self):
+        from tests.database import (
+            ALLOWED_TEST_DB_NAMES, ALLOWED_TEST_HOSTS, APPROVED_LOCAL_ENDPOINTS,
+        )
+
+        assert ALLOWED_TEST_HOSTS == {h for h, _, _ in APPROVED_LOCAL_ENDPOINTS}
+        assert ALLOWED_TEST_DB_NAMES == {d for _, _, d in APPROVED_LOCAL_ENDPOINTS}
+        assert "wallet_autopilot" not in ALLOWED_TEST_DB_NAMES
+
+
+class TestResetRefusesEveryUnsafeEndpoint:
+    """The real safety boundary: _reset() itself, not the shell runner."""
+
+    @staticmethod
+    def _module():
+        import importlib.util
+
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))),
+            "..", "scripts", "bootstrap_test_db.py",
+        )
+        spec = importlib.util.spec_from_file_location("bootstrap_probe3", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @pytest.mark.parametrize("endpoint", [
+        "127.0.0.1:5432/wallet_autopilot",          # the development database
+        "localhost:5432/wallet_autopilot",
+        "127.0.0.1:5433/postgres",
+        "127.0.0.1:5434/wallet_autopilot_test",
+        "127.0.0.1:5433/arbitrary_db",
+        "prod.example.com:5432/wallet_autopilot_test",
+    ])
+    def test_reset_opens_no_connection_for_an_unsafe_endpoint(
+        self, monkeypatch, endpoint
+    ):
+        """pg_terminate_backend / DROP DATABASE must be unreachable.
+
+        The engine factory is replaced with a landmine: if _reset ever
+        gets far enough to connect, the test fails loudly rather than
+        quietly dropping something.
+        """
+        import asyncio
+
+        module = self._module()
+
+        def landmine(*args, **kwargs):
+            raise AssertionError(
+                f"_reset opened a connection to {endpoint} — "
+                "destructive SQL was the next statement"
+            )
+
+        monkeypatch.setattr(module, "create_async_engine", landmine)
+
+        loop = asyncio.new_event_loop()
+        try:
+            with pytest.raises((UnsafeTestDatabase, UnsafeDatabaseName)):
+                loop.run_until_complete(
+                    module._reset(f"{D}://postgres:postgres@{endpoint}")
+                )
+        finally:
+            loop.close()
