@@ -20,7 +20,11 @@ from typing import Optional, List, Dict, Any
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.core.database import async_session_factory
+# Resolved at CALL time via the module, never bound at import. An
+# import-time binding captures whichever engine existed when this
+# module was first imported, so a test that swaps the engine gets
+# ignored and its writes land in the wrong database.
+import app.core.database as _database
 from app.core.logging import get_logger
 from app.models.wallet import TrackedWallet, WalletStatus
 from app.models.system import SystemEvent
@@ -100,7 +104,7 @@ class RuntimeServiceManager:
         if not self._listener:
             return 0
 
-        async with async_session_factory() as db:
+        async with _database.async_session_factory() as db:
             rows = (await db.execute(
                 select(TrackedWallet.address).where(
                     TrackedWallet.status == WalletStatus.MONITORING,

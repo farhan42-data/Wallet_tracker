@@ -4,7 +4,7 @@
 repository is a historical specification. Where they disagree with this
 file, this file is correct.
 
-Last updated: 2026-08-17 — Phase G2-B, Gates I/L verified
+Last updated: 2026-08-18 — Phase G2-B I/L verified; regression moved to local PostgreSQL
 
 ---
 
@@ -36,7 +36,8 @@ the current tree. No result below is inferred from code inspection.
 |---|---|---|
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
-| **Full regression** | `pytest tests/ -v` | **652 collected, 652 passed, 0 skipped, 0 failed, 0 errors, exit 0, 26m33s** (21:07:45–21:34:19 PKT) |
+| Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
+| **Full regression (local, current tree)** | `cd backend && python -m pytest tests/ -v` | **662 collected, 662 passed, 0 skipped, 0 failed, 0 errors, exit 0, 23.11s** (2026-08-18 17:49:49–17:50:13 PKT) |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -52,15 +53,91 @@ intent, no order and no position, and its funding/execution durations are
 null rather than zero. A replayed signature yields a different
 correlation id, because it is a different processing run.
 
-**Environmental limitation.** The suite runs against a shared remote
-database at roughly 940ms round trip. Earlier runs hit statement timeouts
-during teardown; a wedged orphaned `uvicorn` process (PID 67400, from
-Aug 15, ignoring SIGTERM, not listening, holding no database connection)
-was cleared before this regression, but it was **not** the cause — it held
-no pool. Contention on the shared database remains the likeliest
-explanation and is not fixed. Test isolation is now correct by
-construction rather than by deletion-order patching: each test owns a
-user, and one raw delete cascades exactly its rows.
+**Hardening after review (2026-08-17).** Two observability gaps were
+found by inspection of the committed tree and corrected. Neither changes
+strategy, risk, scoring, accounting, price causality, correlation
+semantics, dataset identity or eligibility.
+
+1. *Real external provenance.* `BlockchainListener` built its event dict
+   without `event_source`, so `live.py`'s
+   `event.get("event_source", "UNKNOWN")` would have traced a genuine
+   Helius event as UNKNOWN — an outcome that could never satisfy Gate H.
+   The listener now stamps `REAL_EXTERNAL` explicitly at the ingestion
+   boundary. The label is never inferred from wallet type, address shape
+   or signature format, because an inference a fixture could satisfy
+   would let a fixture pose as live-path proof. FIXTURE and INJECTED keep
+   their meanings; UNKNOWN remains the absence of a label.
+2. *SELL execution latency.* The BUY path timed `submit_entry`; the SELL
+   path called `submit_exit` with no boundary, so exits reported no
+   execution duration and the latency picture covered half the lifecycle.
+   The exit loop is now measured. Where no position exists or no exit
+   price can be derived, execution is SKIPPED with an explicit reason and
+   a null duration rather than a fabricated zero.
+
+Targeted verification of both: `tests/unit/test_event_provenance.py`
+8 passed (0.17s); `tests/unit/test_g2b_observability.py` 51 passed
+(0.70s); `tests/integration/test_trace_entrypoint_e2e.py` **18 passed,
+0 failed, exit 0** (16m16s). The full regression above predates these two
+corrections.
+
+**Environmental limitation — resolved for the regression suite.** Two
+attempts to re-run the full regression against Supabase on the current
+tree failed environmentally, never reproducibly:
+
+- run A: `ConnectionDoesNotExistError` (socket `recv` timeout) on a
+  single-row indexed SELECT — 661/662, exit 1
+- run B: `QueryCanceledError: canceling statement due to statement
+  timeout` on `DELETE FROM users WHERE id = $1` in namespace teardown,
+  already under `SET LOCAL statement_timeout = '180s'`; the run had
+  managed 31 of 662 tests in 36m37s before being stopped
+
+Both failed in code untouched by this phase, and both passed in isolation
+(20.60s and 78.68s). The cause was the ~940ms shared remote link, not the
+product. The regression suite now runs against local PostgreSQL — see
+TEST INFRASTRUCTURE below. Test isolation remains correct by
+construction: each test owns a user, and one raw delete cascades exactly
+its rows.
+
+---
+
+## TEST INFRASTRUCTURE (2026-08-18)
+
+**The ordinary regression no longer depends on Supabase.**
+
+| | |
+|---|---|
+| Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
+| Command | `./scripts/test-local.sh` (or `cd backend && python -m pytest tests/ -v`) |
+| Current-tree local full regression | **PASS** — 662/662, 0 failed, 0 errors, exit 0, **23.11s** |
+| Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
+| Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
+| Readiness | `pg_isready` polled, never a fixed sleep |
+| Schema | `Base.metadata.create_all` + `alembic stamp head`; `alembic current` == `alembic heads` == `0007_trace_notes` |
+
+Three database roles are now distinct: local development (`:5432`), local
+test (`:5433`, disposable, tmpfs), and Supabase (acceptance / migration /
+live only, reached solely through `scripts/test-supabase.sh` under an
+explicit `WALLET_AUTOPILOT_ACCEPTANCE=1` opt-in).
+
+`tests/database.py` **refuses** to run the suite against anything remote
+rather than silently redirecting it — the namespace teardown issues real
+DELETEs, so a misconfigured run could destroy real research observations.
+Every run prints the database it is using in the pytest header.
+
+**Why the schema is created rather than migrated.** Migration `0001`
+states that earlier tables came from `create_all`, so Alembic is not the
+authority for the base schema; `0002` has no existence guard and fails on
+a genuinely empty database. `scripts/bootstrap_test_db.py` therefore
+builds the schema the way the real database was built, then verifies that
+9 tables carry every column the migration chain adds, so model/migration
+drift surfaces immediately.
+
+**Known limitation.** Three integration files predating the namespace
+approach (`test_activity_e2e`, `test_live_to_paper`, `test_wallet_removal`)
+reuse stable identities instead of cleaning up, leaving a few rows behind.
+Two consecutive full runs both passed, so they are idempotent on reuse,
+and the local database is disposable — but they are not namespace-isolated
+and should be converted before any concurrent execution.
 
 ---
 
@@ -225,6 +302,10 @@ Not sufficient to optimise anything.
 | persist | 44 | 1613.4 | 5054.5 | yes (raw evidence only) |
 | **end-to-end** | 67 | **19783.3** | **39768.5** | yes |
 | **unaccounted** | 67 | **15846.2** | **39768.5** | residual |
+
+These 67 traces predate the SELL execution boundary, so the `execution`
+row above describes entries only. Exits were unmeasured when this table
+was produced and are not represented in it.
 
 Strategy and parsing are sub-millisecond. Every material cost is I/O:
 database writes (funding 1.1s, execution 1.7s, persist 1.6s) and the

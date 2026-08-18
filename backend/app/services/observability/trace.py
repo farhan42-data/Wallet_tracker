@@ -46,6 +46,25 @@ STAGES = (
 )
 
 
+# The three provenance categories. Their meanings are fixed:
+#
+# - REAL_EXTERNAL — arrived from the chain via the live listener. ONLY the
+#   real ingestion boundary may apply this label, and it does so
+#   explicitly. It is never inferred from wallet type, address shape,
+#   signature or any downstream logic, because an inference that can be
+#   satisfied by a fixture would let a fixture masquerade as proof the
+#   live path works (Gate H).
+# - FIXTURE — constructed by a test.
+# - INJECTED — pushed in through an entry point by hand or by a tool.
+#
+# UNKNOWN is the absence of a label, not a fourth category. An event that
+# reaches the pipeline unlabelled is a defect in whatever produced it.
+EVENT_SOURCE_REAL_EXTERNAL = "REAL_EXTERNAL"
+EVENT_SOURCE_FIXTURE = "FIXTURE"
+EVENT_SOURCE_INJECTED = "INJECTED"
+EVENT_SOURCE_UNKNOWN = "UNKNOWN"
+
+
 def new_correlation_id() -> str:
     """Mint the canonical id for one processing run of one event."""
     return str(uuid.uuid4())

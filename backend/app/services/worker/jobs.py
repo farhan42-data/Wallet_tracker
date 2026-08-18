@@ -16,7 +16,11 @@ from typing import Optional, Dict, Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import async_session_factory
+# Resolved at CALL time via the module, never bound at import. An
+# import-time binding captures whichever engine existed when this
+# module was first imported, so a test that swaps the engine gets
+# ignored and its writes land in the wrong database.
+import app.core.database as _database
 from app.core.logging import get_logger
 from app.models.wallet import TrackedWallet, WalletStatus
 from app.models.backtest import BacktestRun
@@ -81,7 +85,7 @@ async def run_wallet_pipeline_job(
     _running[key] = "RUNNING"
 
     try:
-        async with async_session_factory() as db:
+        async with _database.async_session_factory() as db:
             wallet = (await db.execute(
                 select(TrackedWallet).where(TrackedWallet.id == wallet_id)
             )).scalar_one_or_none()
@@ -94,7 +98,7 @@ async def run_wallet_pipeline_job(
             await db.commit()
 
         # Ingestion — its own transaction so partial progress is durable.
-        async with async_session_factory() as db:
+        async with _database.async_session_factory() as db:
             wallet = (await db.execute(
                 select(TrackedWallet).where(TrackedWallet.id == wallet_id)
             )).scalar_one()
@@ -114,7 +118,7 @@ async def run_wallet_pipeline_job(
             }
 
         # Analysis.
-        async with async_session_factory() as db:
+        async with _database.async_session_factory() as db:
             wallet = (await db.execute(
                 select(TrackedWallet).where(TrackedWallet.id == wallet_id)
             )).scalar_one()
@@ -143,7 +147,7 @@ async def run_wallet_pipeline_job(
         _running[key] = "FAILED"
         logger.error("Wallet pipeline failed", wallet_id=str(wallet_id), error=str(e))
         try:
-            async with async_session_factory() as db:
+            async with _database.async_session_factory() as db:
                 w = (await db.execute(
                     select(TrackedWallet).where(TrackedWallet.id == wallet_id)
                 )).scalar_one_or_none()
@@ -168,7 +172,7 @@ async def run_backtest_job(
     _running[key] = "RUNNING"
 
     try:
-        async with async_session_factory() as db:
+        async with _database.async_session_factory() as db:
             run = (await db.execute(
                 select(BacktestRun).where(BacktestRun.id == backtest_id)
             )).scalar_one_or_none()
@@ -180,7 +184,7 @@ async def run_backtest_job(
             run.status = "running"
             await db.commit()
 
-        async with async_session_factory() as db:
+        async with _database.async_session_factory() as db:
             run = (await db.execute(
                 select(BacktestRun).where(BacktestRun.id == backtest_id)
             )).scalar_one()
@@ -223,7 +227,7 @@ async def run_backtest_job(
         _running[key] = "FAILED"
         logger.error("Backtest failed", backtest_id=str(backtest_id), error=str(e))
         try:
-            async with async_session_factory() as db:
+            async with _database.async_session_factory() as db:
                 r = (await db.execute(
                     select(BacktestRun).where(BacktestRun.id == backtest_id)
                 )).scalar_one_or_none()

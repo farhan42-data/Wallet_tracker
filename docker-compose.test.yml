@@ -1,0 +1,56 @@
+# Local PostgreSQL for the regression suite.
+#
+# The suite previously ran against remote Supabase, where a ~940ms round
+# trip made a full regression take 27-50 minutes and produced failures
+# that were transport symptoms rather than defects: dropped connections,
+# statement timeouts, teardown timeouts, none reproducible in isolation.
+#
+# This instance is disposable and holds no developer, research or live
+# data. It is deliberately NOT the development database on :5432 — a test
+# run destroys its own rows, and it must never be able to reach real ones.
+#
+#   docker compose -f docker-compose.test.yml up -d
+#
+# Nothing here weakens PostgreSQL semantics. Constraints, foreign keys,
+# transactions and isolation behave exactly as in production; only crash
+# durability is traded away, which is meaningless for a throwaway database.
+
+services:
+  test-db:
+    # Matches the development image in docker-compose.yml. Postgres 16
+    # provides gen_random_uuid() natively, which migration 0005 uses as a
+    # server default, so no extension is required.
+    image: postgres:16-alpine
+    container_name: wallet_autopilot_test_db
+    environment:
+      POSTGRES_DB: wallet_autopilot_test
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      # Skip fsync-heavy initdb work; this database is never recovered.
+      POSTGRES_INITDB_ARGS: "--nosync"
+    ports:
+      # 5433 on the host so it can never be confused with the development
+      # database on 5432.
+      - "127.0.0.1:5433:5432"
+    # The data directory lives in RAM: fast, and guaranteed to leave
+    # nothing behind on the developer's disk.
+    tmpfs:
+      - /var/lib/postgresql/data
+    command:
+      - postgres
+      # Durability settings only. A test database that loses its contents
+      # on power failure is working as intended.
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - max_connections=200
+    healthcheck:
+      # A real readiness probe, not a timed guess.
+      test: ["CMD-SHELL", "pg_isready -U postgres -d wallet_autopilot_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

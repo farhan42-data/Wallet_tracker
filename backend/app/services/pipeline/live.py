@@ -33,7 +33,11 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import async_session_factory
+# Resolved at CALL time via the module, never bound at import. An
+# import-time binding captures whichever engine existed when this
+# module was first imported, so a test that swaps the engine gets
+# ignored and its writes land in the wrong database.
+import app.core.database as _database
 from app.core.logging import get_logger
 from app.models.wallet import TrackedWallet, WalletStatus
 from app.models.transaction import WalletTransaction, TransactionType
@@ -193,7 +197,7 @@ async def _handle_wallet_event_inner(event: dict, trace_box: dict) -> dict:
         return result.as_dict()
 
     try:
-        async with async_session_factory() as db:
+        async with _database.async_session_factory() as db:
             if await _already_stored(db, signature):
                 result.is_duplicate = True
                 result.stage = "duplicate"
@@ -266,7 +270,7 @@ async def _handle_wallet_event_inner(event: dict, trace_box: dict) -> dict:
             result.value_sol = parsed.value_sol
 
         # ── Persist raw evidence, idempotently ──────────────────────
-        async with async_session_factory() as db:
+        async with _database.async_session_factory() as db:
           # Measures RAW TRANSACTION EVIDENCE persistence only. The trace
           # row itself is written afterwards, outside the measured
           # pipeline, so this is not "complete pipeline persistence".
@@ -305,7 +309,7 @@ async def _handle_wallet_event_inner(event: dict, trace_box: dict) -> dict:
         # A single session for the whole decision path, because each new
         # session costs a full network round trip to the database (§38/§39).
         if result.classification in ("BUY", "SELL") and result.token_address:
-            async with async_session_factory() as db:
+            async with _database.async_session_factory() as db:
                 st = await runtime_state.get_state(db, wallet.user_id)
                 allowed, block_reasons = runtime_state.can_open_new_trades(st)
 
@@ -641,6 +645,14 @@ async def _handle_source_sell(db, wallet, parsed, result, trace=None) -> None:
     if not positions:
         result.stage = "no_position"
         result.skipped_reason = "Source sold, but we hold no paper position."
+        # Nothing was executed, so execution has no duration. Recording a
+        # zero here would claim an instantaneous exit that never happened.
+        if trace is not None:
+            trace.skip(
+                "execution",
+                "Source sold but we hold no open paper position in this "
+                "token, so no exit was submitted.",
+            )
         return
 
     exit_price = derive_price_sol(parsed)
@@ -650,16 +662,30 @@ async def _handle_source_sell(db, wallet, parsed, result, trace=None) -> None:
             "Source sold but no usable exit price could be derived — the "
             "position is left OPEN rather than closed at an invented price."
         )
+        if trace is not None:
+            trace.skip(
+                "execution",
+                "No usable exit price could be derived, so no exit was "
+                "submitted and the position was left open.",
+            )
         return
 
+    # The exit is the SELL side's execution. Measured around the calls that
+    # actually run, exactly as the BUY path measures submit_entry — the
+    # boundary spans every position closed by this one source sell.
     closed = []
-    for pos in positions:
-        r = await paper_executor.submit_exit(
-            db, position=pos, observed_price_sol=exit_price,
-            source_signature=result.signature, exit_reason=EXIT_MIRROR_SOURCE,
-        )
-        if r.accepted:
-            closed.append(r.as_dict())
+    _exec_stage = (
+        trace.stage("execution") if trace is not None
+        else __import__("contextlib").nullcontext()
+    )
+    with _exec_stage:
+        for pos in positions:
+            r = await paper_executor.submit_exit(
+                db, position=pos, observed_price_sol=exit_price,
+                source_signature=result.signature, exit_reason=EXIT_MIRROR_SOURCE,
+            )
+            if r.accepted:
+                closed.append(r.as_dict())
 
     result.paper = {"closed": closed}
     result.stage = "paper_closed" if closed else "exit_duplicate"

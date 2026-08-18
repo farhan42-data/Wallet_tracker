@@ -62,6 +62,32 @@ class StubParsed:
         self.raw_data = {}
 
 
+class StubParsedSell:
+    """The mirror of StubParsed: TOKEN->SOL, which classifies as a SELL."""
+
+    def __init__(self, signature, when, token, quantity=2000.0):
+        self.signature = signature
+        self.block_time = when
+        self.is_swap = True
+        self.success = True
+        self.transaction_type = "SWAP"
+        self.token_in_address = token
+        self.token_in_amount = quantity
+        self.token_in_symbol = None
+        self.token_out_address = SOL_MINT
+        self.token_out_amount = 2.4
+        self.token_out_symbol = None
+        self.value_sol = 2.4
+        self.value_usd = None
+        self.fee_sol = 0.000005
+        self.slot = 901
+        self.dex = "PUMP_AMM"
+        self.program_id = None
+        self.pool_address = None
+        self.instruction_index = 0
+        self.raw_data = {}
+
+
 class StubProvider:
     def __init__(self, parsed):
         self._parsed = parsed
@@ -204,6 +230,22 @@ async def _drive(ns, monkeypatch, tag="ep"):
     return result
 
 
+async def _drive_sell(ns, monkeypatch, tag="sell"):
+    """One controlled SELL through the REAL entry point."""
+    signature = ns.signature(tag)
+    parsed = StubParsedSell(
+        signature, datetime.now(timezone.utc), ns.token_address,
+    )
+    monkeypatch.setattr(live_mod, "_get_provider", lambda: StubProvider(parsed))
+    result = await live_mod.handle_wallet_event({
+        "signature": signature,
+        "wallet_address": ns.wallet_address,
+        "event_source": "FIXTURE",
+    })
+    ns.remember(result.get("correlation_id"))
+    return result
+
+
 async def _records_for(cid):
     async with db_module.async_session_factory() as db:
         async def ids(model):
@@ -313,6 +355,72 @@ class TestCopyChainIsComplete:
         assert trace.funding_ms is not None
         assert trace.execution_status == "COMPLETED"
         assert trace.execution_ms is not None
+
+
+# ── SELL execution timing ────────────────────────────────────────────
+class TestSellExecutionIsMeasured:
+    """The exit is execution too, and was previously unmeasured.
+
+    The BUY path timed `submit_entry`; the SELL path called `submit_exit`
+    with no boundary at all, so every exit reported no execution duration
+    and the latency picture covered only half the lifecycle.
+    """
+
+    async def test_sell_records_a_real_execution_duration(
+        self, ns, monkeypatch
+    ):
+        # Open a position first — an exit needs something to close.
+        buy = await _drive(ns, monkeypatch, "sellsetup")
+        assert buy["stage"] == "paper_filled", (
+            f"could not open a position to sell: {buy['stage']}"
+        )
+
+        sell = await _drive_sell(ns, monkeypatch, "sellexec")
+        assert sell["stage"] == "paper_closed", (
+            f"the exit did not complete: {sell['stage']} "
+            f"({sell.get('skipped_reason')})"
+        )
+
+        trace = (await _records_for(sell["correlation_id"]))["trace"]
+        assert trace is not None, "the SELL produced no trace"
+        assert trace.execution_status == "COMPLETED", (
+            f"exit ran but execution status is {trace.execution_status}"
+        )
+        assert trace.execution_ms is not None, (
+            "submit_exit ran but no execution duration was recorded"
+        )
+        # A real database round trip cannot be free. This is the check that
+        # a fabricated zero would fail.
+        assert trace.execution_ms > 0, (
+            "execution duration is zero — that is a fabricated value, not a "
+            "measurement of a real call"
+        )
+        assert trace.execution_ms <= (trace.end_to_end_ms or 0) + 1, (
+            "execution cannot have taken longer than the whole run"
+        )
+
+    async def test_sell_with_no_position_skips_execution_with_a_reason(
+        self, ns, monkeypatch
+    ):
+        """Nothing executed, so no duration — not a duration of zero."""
+        sell = await _drive_sell(ns, monkeypatch, "sellnopos")
+        assert sell["stage"] == "no_position", (
+            f"expected no position to close, got {sell['stage']}"
+        )
+
+        trace = (await _records_for(sell["correlation_id"]))["trace"]
+        assert trace is not None
+        assert trace.execution_status in ("SKIPPED", "NOT_REACHED"), (
+            f"no exit was submitted but execution reports "
+            f"{trace.execution_status}"
+        )
+        assert trace.execution_ms is None, (
+            f"no exit ran but execution recorded {trace.execution_ms}ms"
+        )
+        if trace.execution_status == "SKIPPED":
+            assert trace.execution_note, (
+                "a skipped execution must say why it was skipped"
+            )
 
 
 # ── The non-COPY path, asserted unconditionally ──────────────────────

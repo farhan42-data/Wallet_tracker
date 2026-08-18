@@ -22,6 +22,7 @@ from websockets.exceptions import ConnectionClosed
 
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.services.observability.trace import EVENT_SOURCE_REAL_EXTERNAL
 
 logger = get_logger(__name__)
 
@@ -284,6 +285,12 @@ class BlockchainListener:
                 break
 
         # Build event
+        #
+        # This is the real external ingestion boundary — the only place an
+        # event genuinely arrives from the chain — so it is the only place
+        # entitled to stamp REAL_EXTERNAL. Without this the pipeline falls
+        # back to UNKNOWN and a genuine Helius event would be indexed as
+        # unlabelled, which is precisely the evidence Gate H needs.
         event = {
             "type": "wallet_transaction",
             "signature": signature,
@@ -293,6 +300,7 @@ class BlockchainListener:
             "logs": value.get("logs", []),
             "err": value.get("err"),
             "detected_at": self._last_event_at.isoformat(),
+            "event_source": EVENT_SOURCE_REAL_EXTERNAL,
         }
 
         # Dispatch to handler

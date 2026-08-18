@@ -1,0 +1,79 @@
+"""Suite-wide database boundary.
+
+Ordinary tests run against local PostgreSQL, never remote Supabase. This
+file is the single place that decides, so no individual test can drift.
+
+Two separate mechanisms keep tests apart and both are required:
+
+- The local database isolates the SUITE from development data, real
+  research observations and live Helius data.
+- `TestNamespace` isolates each TEST from every other, by giving it its
+  own user whose cascade deletes exactly its rows.
+"""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+import app.core.database as db_module
+from tests.database import redact, resolve_test_database_url
+
+
+def pytest_report_header(config):
+    """State the target database up front, every run.
+
+    A developer should never have to guess which database a test run just
+    wrote to.
+    """
+    try:
+        url = resolve_test_database_url()
+    except Exception as exc:  # surfaced properly by the fixture below
+        return f"database: UNRESOLVED — {exc}"
+    from tests.database import acceptance_mode
+    kind = "REMOTE ACCEPTANCE" if acceptance_mode() else "local test instance"
+    return f"database: {redact(url)} ({kind})"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _database_is_local():
+    """Fail the whole session loudly if the target is not local.
+
+    Deliberately not a silent redirect: the namespace teardown issues real
+    DELETEs, so running it against a managed database could destroy real
+    data. Better to stop than to guess.
+    """
+    resolve_test_database_url()
+
+
+@pytest.fixture(scope="session", autouse=True)
+async def _test_engine(_database_is_local):
+    """Point the application's session factory at the local test database.
+
+    The swap is by module attribute rather than by re-import, because
+    application code resolves `async_session_factory` through the module
+    at call time. An import-time binding would capture the original engine
+    and quietly write to the wrong database — the defect class this
+    project has already been bitten by once.
+    """
+    engine = create_async_engine(
+        resolve_test_database_url(),
+        # A fresh connection per checkout. A shared pool produces
+        # "another operation is in progress" when asyncpg reuses a
+        # connection that is still busy.
+        poolclass=NullPool,
+        connect_args={"server_settings": {"jit": "off"}},
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    original_engine = db_module.engine
+    original_factory = db_module.async_session_factory
+    db_module.engine = engine
+    db_module.async_session_factory = factory
+
+    yield engine
+
+    db_module.engine = original_engine
+    db_module.async_session_factory = original_factory
+    await engine.dispose()
