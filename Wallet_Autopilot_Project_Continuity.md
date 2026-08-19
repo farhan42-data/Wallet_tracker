@@ -45,7 +45,7 @@ isolation. It now runs locally.
 
     ./scripts/test-local.sh          # the ordinary regression
 
-- **1150 tests, ~59s**, twice consecutively from a reset database, zero
+- **1246 tests, ~81s**, twice consecutively from a reset database, zero
   residue verified by query, clean under `-W error::DeprecationWarning`.
 - Local test database: PostgreSQL 16.15 at
   `127.0.0.1:5433/wallet_autopilot_test`, disposable, tmpfs, dropped and
@@ -78,10 +78,15 @@ the parsed SQL). Identity is host-bound — the DSN's project reference
 must match `SUPABASE_URL` **and** the host must be Supabase's. Writes
 need a second opt-in plus a per-file allowlist that is currently empty.
 
-Archives come only from `./scripts/make-archive.sh`, which builds from
-`git archive`, excludes every `.env*` except `.env.example`, and content-
-scans for secrets under innocent filenames. **A hand-made ZIP of the
-working directory contains `.env` and is not safe to share.**
+Archives come only from `./scripts/make-archive.sh`. It builds from
+`git archive HEAD`, excludes every path component beginning with `.env`
+(files and directories) except `.env.example`, and content-scans members
+for secrets under innocent filenames — streaming large ones rather than
+skipping them. The scanner is extracted from HEAD, not the working tree,
+and its interpreter is not selectable by environment: both were bypasses.
+`.gitignore` now matches the same policy, so what cannot ship also cannot
+be committed. **A hand-made ZIP of the working directory contains `.env`
+and is not safe to share.**
 
 ---
 

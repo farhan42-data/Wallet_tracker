@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import zipfile
 
 import pytest
@@ -44,7 +45,9 @@ def _verifier_snippet() -> str:
 
     # Everything from the pattern definitions onward, minus the
     # git-archive line that would replace our planted archive.
-    start = source.index("ENV_ALLOWED=")
+    # Anchor on whichever pattern definition comes first, so reordering
+    # them cannot silently drop one from the extracted snippet.
+    start = min(source.index("ENV_ANY="), source.index("ENV_ALLOWED="))
     body = source[start:]
     body = body.replace('git archive --format=zip --output="$OUT" HEAD\n', "")
     body = body.replace('cd "$ROOT"\n', "")
@@ -382,3 +385,286 @@ class TestContentLevelSecretScan:
         broken = workdir / "broken.zip"
         broken.write_bytes(b"not a zip")
         assert self._scan(str(broken)).returncode != 0
+
+
+class TestScannerCannotBeDisabledByEnvironment:
+    """P1-A: the verification command must not come from the caller.
+
+    `"${ARCHIVE_PYTHON:-python3}" scan_archive_secrets.py` meant
+    `ARCHIVE_PYTHON=true ./scripts/make-archive.sh` replaced the scanner
+    with /usr/bin/true and every archive passed. Reproduced before the
+    fix: the same archive was rejected normally and accepted with the
+    variable set.
+    """
+
+    @staticmethod
+    def _repo_with_secret(tmp_path):
+        """A real git repo whose HEAD contains a secret in config.json."""
+        repo = tmp_path / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        marker = "-----BEGIN " + "RSA PRIVATE KEY" + "-----"
+        (repo / "config.json").write_text(
+            f"{marker}\nMIIEowIBAAKCAQEA000000000000\n"
+        )
+        # HEAD must carry the same scanner the script will extract.
+        real_scripts = os.path.dirname(os.path.abspath(SCRIPT))
+        for name in ("make-archive.sh", "scan_archive_secrets.py"):
+            shutil.copy(os.path.join(real_scripts, name), repo / "scripts" / name)
+        os.chmod(repo / "scripts" / "make-archive.sh", 0o755)
+
+        subprocess.run(["git", "init", "-q", "."], cwd=repo, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t",
+             "commit", "-qm", "fixture"],
+            cwd=repo, check=True,
+        )
+        return repo
+
+    def _make(self, repo, out, env_extra=None):
+        env = dict(os.environ)
+        env.update(env_extra or {})
+        return subprocess.run(
+            ["bash", str(repo / "scripts" / "make-archive.sh"), str(out)],
+            capture_output=True, text=True, timeout=300, cwd=str(repo), env=env,
+        )
+
+    def test_the_secret_is_rejected_normally(self, tmp_path):
+        repo = self._repo_with_secret(tmp_path)
+        result = self._make(repo, tmp_path / "n.zip")
+        assert result.returncode != 0, result.stdout
+        assert "config.json" in result.stderr
+
+    @pytest.mark.parametrize("env_extra", [
+        {"ARCHIVE_PYTHON": "true"},
+        {"ARCHIVE_PYTHON": "/usr/bin/true"},
+        {"ARCHIVE_PYTHON": "/bin/echo"},
+        {"SCANNER_PYTHON": "true"},
+        {"PYTHON": "true"},
+    ])
+    def test_no_environment_variable_can_disable_the_scan(
+        self, tmp_path, env_extra
+    ):
+        repo = self._repo_with_secret(tmp_path)
+        result = self._make(repo, tmp_path / "b.zip", env_extra)
+        assert result.returncode != 0, (
+            f"{env_extra} disabled the content scan:\n{result.stdout}"
+        )
+        assert not (tmp_path / "b.zip").exists()
+
+
+class TestScannerIsPinnedToHead:
+    """P1-B: the archive is HEAD's, so the scanner must be HEAD's too.
+
+    Running a working-tree scanner against a `git archive HEAD` lets an
+    uncommitted edit weaken the verification of committed content.
+    """
+
+    def test_a_neutered_working_tree_scanner_cannot_weaken_it(self, tmp_path):
+        repo = TestScannerCannotBeDisabledByEnvironment._repo_with_secret(tmp_path)
+
+        # Replace the WORKING TREE scanner with one that approves
+        # everything, leaving HEAD's copy intact.
+        (repo / "scripts" / "scan_archive_secrets.py").write_text(
+            "import sys\nraise SystemExit(0)\n"
+        )
+
+        result = subprocess.run(
+            ["bash", str(repo / "scripts" / "make-archive.sh"),
+             str(tmp_path / "h.zip")],
+            capture_output=True, text=True, timeout=300, cwd=str(repo),
+        )
+        assert result.returncode != 0, (
+            "a modified working-tree scanner weakened verification of a "
+            f"HEAD archive:\n{result.stdout}"
+        )
+        assert "config.json" in result.stderr
+
+    def test_a_missing_head_scanner_fails_closed(self, tmp_path):
+        repo = TestScannerCannotBeDisabledByEnvironment._repo_with_secret(tmp_path)
+        subprocess.run(["git", "rm", "-q", "--cached",
+                        "scripts/scan_archive_secrets.py"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t",
+             "commit", "-qm", "drop scanner"], cwd=repo, check=True,
+        )
+        result = subprocess.run(
+            ["bash", str(repo / "scripts" / "make-archive.sh"),
+             str(tmp_path / "m.zip")],
+            capture_output=True, text=True, timeout=300, cwd=str(repo),
+        )
+        assert result.returncode != 0
+        assert "scanner" in result.stderr.lower()
+
+
+class TestEnvironmentDirectoriesAreRefused:
+    """P1-C: `.env` with a slash after it is still `.env`."""
+
+    @pytest.mark.parametrize("name", [
+        ".env/secret.txt",
+        ".env/nested/deeper/creds.txt",
+        "frontend/.env/secret.txt",
+        "backend/.env/config",
+        ".env.local/creds.txt",
+        ".env.production.local/x",
+        ".envrc/script.sh",
+        ".env.test/values",
+    ])
+    def test_a_directory_beginning_with_env_is_refused(self, workdir, name):
+        archive = _make_archive(str(workdir / "dir.zip"), [name])
+        result = _run_verifier(archive)
+        assert result.returncode != 0, (
+            f"{name} was allowed into the archive:\n{result.stdout}"
+        )
+
+    @pytest.mark.parametrize("name", [
+        ".env.example", "backend/.env.example",
+    ])
+    def test_the_template_is_still_the_one_exception(self, workdir, name):
+        archive = _make_archive(str(workdir / "ok.zip"), [name])
+        assert _run_verifier(archive).returncode == 0
+
+    def test_a_file_merely_starting_with_env_is_unaffected(self, workdir):
+        """`environment.py` is not an environment file."""
+        archive = _make_archive(
+            str(workdir / "u.zip"), ["backend/app/environment.py", "envoy.yaml"]
+        )
+        assert _run_verifier(archive).returncode == 0
+
+
+class TestCredentialNameCoverage:
+    """P1-D: the assignment rule is a suffix rule, not an enumeration."""
+
+    SCANNER = os.path.join(REPO, "..", "scripts", "scan_archive_secrets.py")
+    #: Long, random-looking, and not a placeholder.
+    VALUE = "aB3xQ9zK2mN7pR4t" + "W8yE1uI5oP0sD6fG"
+
+    def _scan_content(self, tmp_path, filename, content):
+        archive = tmp_path / "c.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr(filename, content)
+        return subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=120,
+        )
+
+    @pytest.mark.parametrize("filename", [
+        "config.json", "settings.json", "credentials.json", "data.txt",
+    ])
+    @pytest.mark.parametrize("key", [
+        "CLIENT_SECRET", "JWT_SECRET", "DATABASE_PASSWORD", "DATABASE_SECRET",
+        "AUTH_SECRET", "REFRESH_TOKEN", "SUPABASE_SERVICE_ROLE_KEY",
+        "HELIUS_API_KEY", "BIRDEYE_API_KEY", "STRIPE_SECRET_KEY",
+        "SESSION_TOKEN", "ADMIN_PASSWORD",
+    ])
+    def test_credential_names_are_caught(self, tmp_path, filename, key):
+        result = self._scan_content(
+            tmp_path, filename, f'{key} = "{self.VALUE}"\n'
+        )
+        assert result.returncode != 0, f"{key} in {filename} was not detected"
+        assert filename in result.stderr
+
+    def test_only_path_and_rule_are_reported(self, tmp_path):
+        result = self._scan_content(
+            tmp_path, "config.json", f'JWT_SECRET = "{self.VALUE}"\n'
+        )
+        combined = result.stdout + result.stderr
+        assert self.VALUE not in combined, "the scanner printed the value"
+        assert "config.json" in combined
+
+    @pytest.mark.parametrize("line", [
+        'CLIENT_SECRET = "changeme"',
+        'JWT_SECRET = "your-secret"',
+        'DATABASE_PASSWORD = "postgres"',
+        'HELIUS_API_KEY=your-helius-api-key',
+        'REFRESH_TOKEN = "<YOUR_TOKEN>"',
+        'API_KEY = "{placeholder}"',
+        'SUPABASE_ANON_KEY=your-supabase-anon-key',
+    ])
+    def test_placeholders_still_do_not_fire(self, tmp_path, line):
+        result = self._scan_content(tmp_path, "config.json", line + "\n")
+        assert result.returncode == 0, (
+            f"false positive on a placeholder:\n{result.stderr}"
+        )
+
+
+class TestOversizedTextMembersAreScanned:
+    """P1-E: skipping a large file was fail-open."""
+
+    SCANNER = os.path.join(REPO, "..", "scripts", "scan_archive_secrets.py")
+
+    def test_a_secret_in_a_large_text_member_is_found(self, tmp_path):
+        """>2MB, with the credential near the end."""
+        value = "aB3xQ9zK2mN7pR4t" + "W8yE1uI5oP0sD6fG"
+        body = ("filler line that is not a secret\n" * 90000
+                + f'JWT_SECRET = "{value}"\n')
+        assert len(body.encode()) > 2 * 1024 * 1024
+
+        archive = tmp_path / "big.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("data.txt", body)
+
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=300,
+        )
+        assert result.returncode != 0, (
+            "an oversized text member was skipped — fail open"
+        )
+        assert "data.txt" in result.stderr
+        assert value not in (result.stdout + result.stderr)
+
+    def test_a_secret_spanning_a_chunk_boundary_is_found(self, tmp_path):
+        """The overlap exists so a match cannot fall between chunks."""
+        value = "aB3xQ9zK2mN7pR4t" + "W8yE1uI5oP0sD6fG"
+        line = f'CLIENT_SECRET = "{value}"\n'
+        # Place it just before the 1MB chunk boundary.
+        prefix = "x" * (1024 * 1024 - len(line) // 2)
+        body = prefix + line + ("y" * (1024 * 1024 + 4096))
+
+        archive = tmp_path / "span.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("data.txt", body)
+
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=300,
+        )
+        assert result.returncode != 0, "a boundary-spanning secret was missed"
+
+
+class TestGitignoreMatchesArchivePolicy:
+    """P1-F: what cannot ship must not be committable either."""
+
+    REPO_ROOT = os.path.abspath(os.path.join(REPO, ".."))
+
+    def _ignored(self, name) -> bool:
+        result = subprocess.run(
+            ["git", "check-ignore", "-q", name],
+            cwd=self.REPO_ROOT, capture_output=True, timeout=60,
+        )
+        return result.returncode == 0
+
+    @pytest.mark.parametrize("name", [
+        ".env", ".env.local", ".env.production", ".env.production.local",
+        ".env.development", ".env.development.local", ".env.test",
+        ".env.test.local", ".env.staging", ".env.staging.local", ".envrc",
+    ])
+    def test_environment_files_are_ignored(self, name):
+        assert self._ignored(name), f"{name} is committable"
+
+    def test_the_template_is_not_ignored(self):
+        assert not self._ignored(".env.example")
+
+    def test_the_template_is_actually_tracked(self):
+        result = subprocess.run(
+            ["git", "ls-files", ".env.example"],
+            cwd=self.REPO_ROOT, capture_output=True, text=True, timeout=60,
+        )
+        assert result.stdout.strip() == ".env.example"
+
+    @pytest.mark.parametrize("name", [
+        "x.pem", "x.key", "x.p12", "x.pfx", "id_rsa", "id_ed25519",
+    ])
+    def test_key_material_is_ignored(self, name):
+        assert self._ignored(name), f"{name} is committable"

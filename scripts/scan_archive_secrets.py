@@ -70,13 +70,32 @@ RULES = [
         None,
     ),
     (
-        "generic-assigned-secret",
-        # KEY = "value" where the key names a credential and the value is
-        # long and not a placeholder.
+        "credential-assignment",
+        # A NAME that ends in a credential word, assigned a long value.
+        #
+        # Expressed as a suffix rule rather than a list of exact names:
+        # an enumeration missed CLIENT_SECRET, JWT_SECRET,
+        # DATABASE_PASSWORD and REFRESH_TOKEN, and would miss the next
+        # one too. The value must still be long and non-placeholder, so
+        # this does not fire on `password = "changeme"`.
         re.compile(
-            r"(?i)\b(?:api[_-]?key|secret[_-]?key|service[_-]?role[_-]?key|"
-            r"access[_-]?token|auth[_-]?token|private[_-]?key)\b\s*[:=]\s*"
-            r"['\"]?([A-Za-z0-9_\-]{24,})['\"]?"
+            r"(?i)\b[A-Z0-9_]*"
+            r"(?:SECRET|PASSWORD|PASSWD|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY|"
+            r"SERVICE[_-]?ROLE[_-]?KEY|CREDENTIAL|ACCESS[_-]?KEY)"
+            r"[A-Z0-9_]*\b\s*[:=]\s*"
+            r"['\"]?([A-Za-z0-9_\-\.+/]{16,})['\"]?"
+        ),
+        1,
+    ),
+    (
+        "project-credential",
+        # Names this project actually uses. Kept separate so a finding
+        # says which class of secret it is.
+        re.compile(
+            r"(?i)\b(?:SUPABASE_SERVICE_ROLE_KEY|SUPABASE_ANON_KEY|"
+            r"HELIUS_API_KEY|BIRDEYE_API_KEY|SOLANA_PRIVATE_KEY|"
+            r"WALLET_PRIVATE_KEY)\b\s*[:=]\s*"
+            r"['\"]?([A-Za-z0-9_\-\.+/]{16,})['\"]?"
         ),
         1,
     ),
@@ -90,7 +109,16 @@ TEXT_SUFFIXES = (
     ".properties", ".xml", ".html", ".css", ".lock", "",
 )
 
+#: Text members above this are streamed in overlapping chunks rather
+#: than skipped. Skipping was a fail-OPEN condition: a secret in a 3MB
+#: file was simply never looked at.
 MAX_MEMBER_BYTES = 2 * 1024 * 1024
+
+#: Chunk size and overlap for streaming a large member. The overlap must
+#: exceed the longest pattern so a match cannot be split across a
+#: boundary and missed.
+CHUNK_BYTES = 1024 * 1024
+CHUNK_OVERLAP = 8 * 1024
 
 
 def _is_placeholder(value: str) -> bool:
@@ -125,25 +153,51 @@ def scan_archive(path: str) -> list:
     findings = []
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
-            if info.is_dir() or info.file_size > MAX_MEMBER_BYTES:
+            if info.is_dir():
                 continue
             name = info.filename
             if not name.endswith(TEXT_SUFFIXES):
-                continue
+                continue          # binaries are not scanned for text rules
+
             try:
-                text = archive.read(name).decode("utf-8", errors="ignore")
-            except Exception:
+                if info.file_size <= MAX_MEMBER_BYTES:
+                    chunks = [archive.read(name).decode("utf-8", errors="ignore")]
+                else:
+                    # Streamed with overlap so a pattern spanning a chunk
+                    # boundary is still found. Nothing is skipped for
+                    # being large.
+                    chunks = list(_stream_chunks(archive, name))
+            except Exception as exc:
+                # Fail closed: a member that cannot be read is not cleared.
+                findings.append((name, f"unreadable-member:{type(exc).__name__}"))
                 continue
 
-            for rule, pattern, value_group in RULES:
-                for match in pattern.finditer(text):
-                    if value_group is not None:
-                        value = match.group(value_group)
-                        if _is_placeholder(value):
-                            continue
-                    findings.append((name, rule))
-                    break          # one finding per rule per file is enough
+            seen = set()
+            for text in chunks:
+                for rule, pattern, value_group in RULES:
+                    if rule in seen:
+                        continue
+                    for match in pattern.finditer(text):
+                        if value_group is not None:
+                            if _is_placeholder(match.group(value_group)):
+                                continue
+                        findings.append((name, rule))
+                        seen.add(rule)
+                        break
     return findings
+
+
+def _stream_chunks(archive, name):
+    """Yield overlapping text chunks of a large member."""
+    tail = ""
+    with archive.open(name) as handle:
+        while True:
+            block = handle.read(CHUNK_BYTES)
+            if not block:
+                break
+            text = tail + block.decode("utf-8", errors="ignore")
+            yield text
+            tail = text[-CHUNK_OVERLAP:]
 
 
 def main() -> int:

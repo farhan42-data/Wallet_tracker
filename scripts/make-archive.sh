@@ -41,8 +41,13 @@ OUT="${1:-$ROOT/wallet-autopilot-$(date +%Y%m%d-%H%M%S).zip}"
 # by a list of six suffixes. An allowlist of one known-safe template is
 # the only version of this rule that a new naming convention cannot
 # outgrow.
+# ANY path component beginning with .env — so a DIRECTORY is caught
+# too. `(^|/)\.env($|\.)` matched `.env` and `.env.local` but sailed
+# past `.env/secret.txt` and `frontend/.env/secret.txt`, which is the
+# same credential with a slash after it.
+ENV_ANY='(^|/)\.env[^/]*(/|$)'
+# The single exception, and only as a FILE.
 ENV_ALLOWED='(^|/)\.env\.example$'
-ENV_ANY='(^|/)\.envrc$|(^|/)\.env($|\.)'
 
 # Everything else that must never ship, matched on path.
 FORBIDDEN_PATHS='(^|/)node_modules/|(^|/)venv/|(^|/)\.venv/|(^|/)__MACOSX/|(^|/)\.next/|\.pem$|\.key$|(^|/)id_rsa|(^|/)\.DS_Store$|\.p12$|\.pfx$|(^|/)\.aws/|(^|/)\.ssh/'
@@ -53,7 +58,8 @@ cd "$ROOT"
 # ignored files cannot appear, which is the entire point.
 git archive --format=zip --output="$OUT" HEAD
 
-LISTING="$(mktemp -t wa-archive-listing)"
+# X placeholders: GNU mktemp requires them, and macOS accepts the form.
+LISTING="$(mktemp "${TMPDIR:-/tmp}/wa-archive-listing.XXXXXX")"
 cleanup() { rm -f "$LISTING"; }
 trap cleanup EXIT
 
@@ -112,9 +118,51 @@ fi
 
 # 3 — content scan. A secret under an innocent filename (config.json,
 #     settings.json) would pass every path rule above, so the archive's
-#     text is checked for high-risk material as well. Reports the file
-#     and the rule that fired, NEVER the matched text.
-if ! "${ARCHIVE_PYTHON:-python3}" "$ROOT/scripts/scan_archive_secrets.py" "$OUT"; then
+#     text is checked as well. Reports the file and the rule that fired,
+#     NEVER the matched text.
+#
+#     Two things about HOW it is invoked are load-bearing.
+#
+#     The interpreter is NOT caller-selectable. It used to be
+#     "${ARCHIVE_PYTHON:-python3}", so `ARCHIVE_PYTHON=true
+#     ./scripts/make-archive.sh` replaced the scanner with /usr/bin/true
+#     and every archive passed. A security check whose command comes from
+#     the environment is not a check.
+#
+#     The scanner SOURCE comes from HEAD, not the working tree. The
+#     archive is `git archive HEAD`, so verifying it with a
+#     possibly-modified working-tree scanner would let an uncommitted
+#     edit weaken the scan of committed content. Extracting it from the
+#     same revision keeps the two aligned by construction.
+if [ -x "$ROOT/backend/venv/bin/python" ]; then
+  SCANNER_PYTHON="$ROOT/backend/venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  SCANNER_PYTHON="$(command -v python3)"
+else
+  echo "REFUSING: no Python interpreter available to run the content scan." >&2
+  rm -f "$OUT"
+  exit 1
+fi
+
+SCANNER="$(mktemp "${TMPDIR:-/tmp}/wa-archive-scanner.XXXXXX")"
+cleanup_scanner() { rm -f "$SCANNER"; }
+trap 'cleanup; cleanup_scanner' EXIT
+
+if ! git show HEAD:scripts/scan_archive_secrets.py > "$SCANNER" 2>/dev/null; then
+  echo "REFUSING: could not read the content scanner from HEAD." >&2
+  echo "The archive is built from HEAD, so it must be verified by HEAD's" >&2
+  echo "scanner — a working-tree copy could differ from what is shipped." >&2
+  rm -f "$OUT"
+  exit 1
+fi
+
+if [ ! -s "$SCANNER" ]; then
+  echo "REFUSING: the content scanner from HEAD is empty." >&2
+  rm -f "$OUT"
+  exit 1
+fi
+
+if ! "$SCANNER_PYTHON" "$SCANNER" "$OUT"; then
   echo "REFUSING: content scan found probable secrets (see above)." >&2
   rm -f "$OUT"
   exit 1

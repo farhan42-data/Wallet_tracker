@@ -443,10 +443,13 @@ def assert_local_test_endpoint(url: str) -> None:
 def assert_local_connection_endpoint(url: str) -> None:
     """Which local endpoint the suite may CONNECT to.
 
-    Slightly broader than the destructive set — see
-    APPROVED_LOCAL_ENDPOINTS for why `localhost` is acceptable for a
-    connection and not for a DROP. Like the destructive validator, this
-    reads no environment.
+    Identical to the destructive set: the suite writes, so a connection
+    target gets the same literal-address requirement as a DROP target
+    (P1-A). Kept as a separate function because the two answer different
+    questions and must be free to diverge in the safe direction — the
+    destructive set may never be broader than this one.
+
+    Like the destructive validator, this reads no environment.
     """
     if not url.startswith(REQUIRED_DRIVER + "://"):
         raise UnsafeTestDatabase(

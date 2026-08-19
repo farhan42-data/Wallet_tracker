@@ -18,10 +18,15 @@ out/
 .turbo/
 
 # Environment
-.env
-.env.local
-.env.production
-.env.staging
+#
+# Every .env* is ignored — files and directories — with one exception.
+# Enumerating suffixes left .env.production.local, .env.development,
+# .env.test.local, .env.staging.local and .envrc committable, which is a
+# credential-commit hazard. This matches the archive policy in
+# scripts/make-archive.sh, so what cannot ship also cannot be committed.
+.env*
+.envrc
+!.env.example
 
 # IDE
 .vscode/
@@ -52,6 +57,10 @@ htmlcov/
 # Secrets - NEVER commit these
 *.pem
 *.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
 seed_phrase*
 private_key*
 
