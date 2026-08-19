@@ -115,7 +115,7 @@ its rows.
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 177.0ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 170.0ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
 | Runner concurrency | whole-lifecycle lock — `scripts/testlock.py`, one `O_CREAT\|O_EXCL` write carrying the owner PID |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -358,6 +358,37 @@ Documentation corrected in the same pass: MASTER_STATE and
 `tests/database.py` both still said `localhost` was valid to connect
 through, which stopped being true when P1-A of the previous phase
 narrowed the connection set.
+
+---
+
+## DISTRIBUTABLE ARCHIVE vs WORKING-DIRECTORY ZIP
+
+Two different things have been confused before, so they are named
+explicitly here.
+
+**The distributable archive** is whatever `./scripts/make-archive.sh`
+produces. It is built from `git archive HEAD`, so untracked and ignored
+files cannot appear in it by construction. Verified on the final tree
+(commit `e273eb4`), 244 members:
+
+| Check | Result |
+|---|---|
+| `.env`, `backend/.env` | **0** |
+| every `.env*` member | **0 except `.env.example`** |
+| `node_modules`, `venv`, `.venv` | **0** |
+| `__MACOSX`, `.git` | **0** |
+| `.pem`, `.key`, `id_rsa`/`id_ed25519`/`.p12`/`.pfx` | **0** |
+| exec bits on the three scripts | **0755** |
+| content scanner executed | **yes** — proven by planting a PEM key in a clone's HEAD and observing `config.json [pem-private-key]` |
+| hostile PATH replaces the scanner | **no** — a fake `python3` first in PATH is never consulted |
+| missing `backend/venv` | **fails closed** — refuses, produces no archive |
+
+**A working-directory ZIP is not that**, and must never be shared. Zipping
+the working tree captures `.env`, `backend/.env`, `venv/`,
+`node_modules/`, `__MACOSX/` and `.git/` — everything the archive path
+exists to exclude. It is a developer working copy only. Every ZIP
+inspected during these phases was of that kind, which is why `.env` kept
+appearing in them; that was never evidence about the archive.
 
 ---
 

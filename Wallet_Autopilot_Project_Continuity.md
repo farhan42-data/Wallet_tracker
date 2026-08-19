@@ -89,8 +89,16 @@ source, and a fake `python3` earlier in PATH. Building an archive
 therefore requires `backend/venv`; without it the script refuses rather
 than producing something unverified.
 `.gitignore` now matches the same policy, so what cannot ship also cannot
-be committed. **A hand-made ZIP of the working directory contains `.env`
-and is not safe to share.**
+be committed.
+
+**Two artifacts, only one shareable.** `./scripts/make-archive.sh`
+produces the distributable archive — verified on commit `e273eb4` to
+contain no `.env*` except `.env.example`, no `venv`, `node_modules`,
+`__MACOSX` or `.git`, no key material, with exec bits preserved. A ZIP of
+the working directory is **not** that: it captures `.env`,
+`backend/.env`, `venv/`, `node_modules/` and `.git/`, and must never be
+shared. Every ZIP reviewed during these phases was a working copy, which
+is why `.env` kept appearing in them.
 
 ---
 
