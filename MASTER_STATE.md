@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **860 collected, 860 passed, 0 skipped, 0 failed, 0 errors, exit 0, 36.28s** (2026-08-19 09:16:08–09:16:47 PKT) — repeated from a second reset database: 860 passed, 35.77s, exit 0, zero residue both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **887 collected, 887 passed, 0 skipped, 0 failed, 0 errors, exit 0, 35.64s** (2026-08-19 09:37:20–09:37:59 PKT) — repeated from a second reset database: 887 passed, 35.64s, exit 0, zero residue both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,13 +108,13 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 860/860, 0 failed, 0 errors, exit 0, **36.28s**; repeated **35.77s**, zero residue both times; clean under `-W error::DeprecationWarning` |
+| Current-tree local full regression | **PASS** — 887/887, 0 failed, 0 errors, exit 0, **35.64s**; repeated **35.64s**, zero residue both times; clean under `-W error::DeprecationWarning` |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 167.3ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes` |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 179.6ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes` |
 | Latest commit | see GIT below |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -189,14 +189,32 @@ with both switches on, and that `_reset()` never opens a connection for
 any of them.
 
 **The local boundary is the COMPLETE endpoint** — host, port and database
-together — held as an allowlist:
+together — and destruction is narrower than connection:
 
-| Approved | |
-|---|---|
-| `127.0.0.1:5433/wallet_autopilot_test` | host machine |
-| `localhost:5433/wallet_autopilot_test` | host machine |
-| `[::1]:5433/wallet_autopilot_test` | host machine |
-| `test-db:5432/wallet_autopilot_test` | inside the compose network |
+| Endpoint | May connect | May be DROPPED |
+|---|---|---|
+| `127.0.0.1:5433/wallet_autopilot_test` | yes | **yes — the only one** |
+| `localhost:5433/wallet_autopilot_test` | yes | no |
+| `[::1]:5433/wallet_autopilot_test` | no | no |
+| `test-db:5432/wallet_autopilot_test` | no | no |
+
+Two entries were removed after checking what actually exists rather than
+what the comments claimed. `test-db` is the Compose service name; it does
+**not resolve on the host**, `_reset` always runs on the host, and nothing
+in the repository used it — a hostname identity trusted by a host-side
+destructive primitive, for a path that does not exist. `::1:5433` is
+**unreachable**: the container publishes `127.0.0.1:5433` over IPv4, so
+IPv6 loopback is refused at the socket; it granted trust to an endpoint
+that cannot be used. Running pytest inside the network would need its own
+explicit container boundary, not a shared allowlist.
+
+`localhost` remains valid to CONNECT through — it is verified reachable —
+but cannot be dropped through. A DNS name is an indirection someone else
+can redefine (`/etc/hosts`, or the network for a service name). That is
+tolerable when choosing where to send a SELECT and unacceptable when
+choosing what to DROP, so the destructive set holds one literal loopback
+endpoint, and a regression asserts every destructive host parses as an IP
+address.
 
 A loopback address alone was not sufficient proof: the **development**
 database sits on the same interface at `127.0.0.1:5432/wallet_autopilot`,

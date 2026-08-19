@@ -75,22 +75,43 @@ APPROVED_REMOTE_MUTATING_TESTS = frozenset()
 #: entirely.
 ACCEPTANCE_SUITE_DIR = "tests/acceptance"
 
-#: The COMPLETE endpoints the suite may use, as (host, port, database).
+#: Endpoints a DESTRUCTIVE operation may target, as (host, port, database).
 #:
-#: A host allowlist alone is not enough. The bootstrap runs DROP DATABASE,
-#: and the development database lives on the same loopback interface at
-#: 127.0.0.1:5432/wallet_autopilot — trusting "any local host" put a
-#: developer's own working data one environment variable away from being
-#: dropped. The port and database name are part of the identity.
+#: Exactly one, and deliberately so. `_reset` runs pg_terminate_backend,
+#: DROP DATABASE and CREATE DATABASE, and the only thing that may receive
+#: those is the disposable container published by docker-compose.test.yml.
 #:
-#: `test-db:5432` is the Docker Compose service name, reachable only from
-#: inside that compose network, for running pytest in a container. The
-#: development service (`db`) is deliberately absent.
-APPROVED_LOCAL_ENDPOINTS = frozenset({
+#: A LITERAL loopback address, not a name. A DNS name is an indirection
+#: someone else can redefine — `localhost` can be repointed in
+#: /etc/hosts, and a Compose service name resolves to whatever the
+#: network says it does. That indirection is acceptable when deciding
+#: where to send a SELECT; it is not acceptable when deciding what to
+#: DROP.
+#:
+#: Two entries were removed after checking what actually exists:
+#:
+#: - `test-db:5432` — the Compose service name. It does NOT resolve on the
+#:   host (gaierror), pytest and the bootstrap always run on the host, and
+#:   nothing in the repository used it. It was hostname-based identity
+#:   trusted by a host-side destructive primitive, for a path that does
+#:   not exist. If pytest is ever run inside the network, that needs its
+#:   own explicit container boundary, not a shared allowlist.
+#: - `::1:5433` — unreachable. The container publishes 127.0.0.1:5433
+#:   (IPv4 only), so connecting over IPv6 loopback is refused. It granted
+#:   trust to an endpoint that cannot be used.
+APPROVED_DESTRUCTIVE_ENDPOINTS = frozenset({
     ("127.0.0.1", 5433, "wallet_autopilot_test"),
+})
+
+#: Endpoints the suite may CONNECT to for ordinary local testing.
+#:
+#: A superset of the destructive set. `localhost:5433` is verified
+#: reachable and is kept for developer convenience: it can receive the
+#: suite's DELETEs, which are scoped to a namespace's own rows, but it
+#: can NOT receive a DROP DATABASE. Connecting through a redefined name
+#: costs a confusing test failure; dropping through one costs a database.
+APPROVED_LOCAL_ENDPOINTS = APPROVED_DESTRUCTIVE_ENDPOINTS | frozenset({
     ("localhost", 5433, "wallet_autopilot_test"),
-    ("::1", 5433, "wallet_autopilot_test"),
-    ("test-db", 5432, "wallet_autopilot_test"),
 })
 
 #: Hostnames appearing in an approved endpoint. Derived, never widened
@@ -326,6 +347,47 @@ def assert_local_test_endpoint(url: str) -> None:
 
     endpoint = parse_endpoint(url)      # raises on anything malformed
 
+    if endpoint in APPROVED_DESTRUCTIVE_ENDPOINTS:
+        return
+
+    host, port, database = endpoint
+    approved = "\n  ".join(
+        f"{h}:{p}/{d}" for h, p, d in sorted(APPROVED_DESTRUCTIVE_ENDPOINTS)
+    )
+    raise UnsafeTestDatabase(
+        f"Refusing to perform a DESTRUCTIVE operation on "
+        f"{host}:{port}/{database}.\n\n"
+        "The suite issues real DELETE statements through its namespace "
+        "teardown, and the bootstrap runs DROP DATABASE. A loopback address "
+        "is not sufficient proof of a safe target: the DEVELOPMENT database "
+        "is on the same interface at 127.0.0.1:5432/wallet_autopilot, and "
+        "dropping it would destroy a developer's own data.\n\n"
+        f"Approved endpoints:\n  {approved}\n\n"
+        "Only a LITERAL loopback address is accepted here: a DNS name is "
+        "an indirection someone else can redefine, which is tolerable for "
+        "a SELECT and not for a DROP.\n\n"
+        "Start the local test database with:\n"
+        "  docker compose -f docker-compose.test.yml up -d\n\n"
+        "Remote acceptance testing has its own path: scripts/test-supabase.sh"
+    )
+
+
+def assert_local_connection_endpoint(url: str) -> None:
+    """Which local endpoint the suite may CONNECT to.
+
+    Slightly broader than the destructive set — see
+    APPROVED_LOCAL_ENDPOINTS for why `localhost` is acceptable for a
+    connection and not for a DROP. Like the destructive validator, this
+    reads no environment.
+    """
+    if not url.startswith(REQUIRED_DRIVER + "://"):
+        raise UnsafeTestDatabase(
+            f"The test database URL must use {REQUIRED_DRIVER}: {redact(url)}\n"
+            "PostgreSQL semantics are load-bearing in this project; SQLite "
+            "is not a substitute."
+        )
+
+    endpoint = parse_endpoint(url)
     if endpoint in APPROVED_LOCAL_ENDPOINTS:
         return
 
@@ -334,13 +396,10 @@ def assert_local_test_endpoint(url: str) -> None:
         f"{h}:{p}/{d}" for h, p, d in sorted(APPROVED_LOCAL_ENDPOINTS)
     )
     raise UnsafeTestDatabase(
-        f"Refusing to use {host}:{port}/{database} as the local test "
-        f"database.\n\n"
+        f"Refusing to run the test suite against {host}:{port}/{database}\n\n"
         "The suite issues real DELETE statements through its namespace "
-        "teardown, and the bootstrap runs DROP DATABASE. A loopback address "
-        "is not sufficient proof of a safe target: the DEVELOPMENT database "
-        "is on the same interface at 127.0.0.1:5432/wallet_autopilot, and "
-        "dropping it would destroy a developer's own data.\n\n"
+        "teardown. The DEVELOPMENT database is on the same interface at "
+        "127.0.0.1:5432/wallet_autopilot.\n\n"
         f"Approved endpoints:\n  {approved}\n\n"
         "Start the local test database with:\n"
         "  docker compose -f docker-compose.test.yml up -d\n\n"
@@ -370,7 +429,7 @@ def assert_safe_for_tests(url: str) -> None:
             "is not a substitute."
         )
 
-    assert_local_test_endpoint(url)
+    assert_local_connection_endpoint(url)
 
 
 def is_remote_url(url: str) -> bool:
@@ -517,10 +576,10 @@ def assert_is_intended_supabase(database_url: str, supabase_url) -> str:
 # alone would turn a malformed name into a valid-but-wrong target rather
 # than a refusal.
 
-#: Names the bootstrap may create or drop. Derived from the approved
+#: Names the bootstrap may create or drop. Derived from the DESTRUCTIVE
 #: endpoints so the two can never disagree.
 ALLOWED_TEST_DB_NAMES = frozenset(
-    database for _, _, database in APPROVED_LOCAL_ENDPOINTS
+    database for _, _, database in APPROVED_DESTRUCTIVE_ENDPOINTS
 )
 
 _IDENTIFIER = __import__("re").compile(r"^[a-z_][a-z0-9_]{0,62}$")

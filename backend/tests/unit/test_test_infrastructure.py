@@ -23,6 +23,7 @@ from tests.database import (
     UnsafeDatabaseName,
     WrongRemoteTarget,
     assert_is_intended_supabase,
+    assert_local_connection_endpoint,
     assert_local_test_endpoint,
     assert_safe_database_name,
     assert_collection_permitted,
@@ -43,16 +44,25 @@ D = "postgresql+asyncpg"
 
 
 class TestLocalUrlsAreAccepted:
-    @pytest.mark.parametrize("host,port", [
-        ("127.0.0.1", 5433), ("localhost", 5433), ("test-db", 5432),
-    ])
-    def test_approved_endpoints_pass(self, host, port):
+    @pytest.mark.parametrize("host,port", [("127.0.0.1", 5433), ("localhost", 5433)])
+    def test_approved_connection_endpoints_pass(self, host, port):
         assert_safe_for_tests(
             f"{D}://postgres:postgres@{host}:{port}/wallet_autopilot_test"
         )
 
-    def test_ipv6_loopback_passes(self):
-        assert_safe_for_tests(f"{D}://postgres:postgres@[::1]:5433/wallet_autopilot_test")
+    def test_ipv6_loopback_is_not_approved(self):
+        """The container publishes 127.0.0.1:5433 (IPv4). ::1 is refused."""
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(
+                f"{D}://postgres:postgres@[::1]:5433/wallet_autopilot_test"
+            )
+
+    def test_the_compose_service_name_is_not_approved(self):
+        """`test-db` does not resolve on the host and nothing uses it."""
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(
+                f"{D}://postgres:postgres@test-db:5432/wallet_autopilot_test"
+            )
 
     def test_the_development_service_host_is_not_approved(self):
         """`db` is the DEVELOPMENT compose service. It must never qualify."""
@@ -345,10 +355,9 @@ class TestMutationAuthorisesACategoryNotArbitraryPaths:
 class TestLoopbackTrustBoundary:
     """P1-5: local means LOOPBACK, and must not quietly grow."""
 
-    @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
-    def test_approved_loopback_endpoints_pass(self, host):
+    def test_the_approved_loopback_endpoint_passes(self):
         assert_safe_for_tests(
-            f"{D}://postgres:postgres@{_bracket(host)}:5433/wallet_autopilot_test"
+            f"{D}://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test"
         )
 
     def test_other_loopback_addresses_are_not_approved(self):
@@ -907,8 +916,10 @@ class TestApprovedLocalEndpoints:
         "127.0.0.1:5433/wallet_autopilot",
         "127.0.0.1:5433/arbitrary_db",
         "[::1]:5432/wallet_autopilot",
+        "[::1]:5433/wallet_autopilot_test",
         "127.0.0.1:5433/postgres",
         "test-db:5433/wallet_autopilot_test",
+        "test-db:5432/wallet_autopilot_test",
         "db:5432/wallet_autopilot_test",
     ])
     def test_unapproved_endpoints_are_refused(self, endpoint):
@@ -918,10 +929,8 @@ class TestApprovedLocalEndpoints:
     @pytest.mark.parametrize("endpoint", [
         "127.0.0.1:5433/wallet_autopilot_test",
         "localhost:5433/wallet_autopilot_test",
-        "[::1]:5433/wallet_autopilot_test",
-        "test-db:5432/wallet_autopilot_test",
     ])
-    def test_approved_endpoints_pass(self, endpoint):
+    def test_approved_connection_endpoints_pass(self, endpoint):
         assert_safe_for_tests(f"{D}://postgres:postgres@{endpoint}")
 
     def test_a_missing_port_is_refused_not_defaulted(self):
@@ -944,9 +953,15 @@ class TestApprovedLocalEndpoints:
             ALLOWED_TEST_DB_NAMES, ALLOWED_TEST_HOSTS, APPROVED_LOCAL_ENDPOINTS,
         )
 
+        from tests.database import APPROVED_DESTRUCTIVE_ENDPOINTS
+
         assert ALLOWED_TEST_HOSTS == {h for h, _, _ in APPROVED_LOCAL_ENDPOINTS}
-        assert ALLOWED_TEST_DB_NAMES == {d for _, _, d in APPROVED_LOCAL_ENDPOINTS}
+        assert ALLOWED_TEST_DB_NAMES == {
+            d for _, _, d in APPROVED_DESTRUCTIVE_ENDPOINTS
+        }
         assert "wallet_autopilot" not in ALLOWED_TEST_DB_NAMES
+        # The destructive set must never exceed what may be connected to.
+        assert APPROVED_DESTRUCTIVE_ENDPOINTS <= APPROVED_LOCAL_ENDPOINTS
 
 
 class TestResetRefusesEveryUnsafeEndpoint:
@@ -1195,3 +1210,149 @@ class TestDestructiveBoundaryIgnoresTheEnvironment:
         admin, target = module._admin_url(self.APPROVED)
         assert target == "wallet_autopilot_test"
         assert admin.endswith("/postgres")
+
+
+class TestDestructiveAllowlistIsLiteralLoopbackOnly:
+    """A DNS name must not authorise DROP DATABASE.
+
+    The destructive allowlist previously contained `test-db:5432`, the
+    Compose service name, on the theory that it was reachable only inside
+    the container network. But `_reset` runs on the HOST — test-local.sh
+    invokes it there — so that was a hostname-based identity trusted by a
+    host-side destructive primitive. Checked rather than assumed:
+    `test-db` does not resolve on the host at all, nothing in the
+    repository used it, and no container-side pytest mode exists.
+
+    `::1:5433` was removed for a different reason: the container publishes
+    127.0.0.1:5433 over IPv4, so IPv6 loopback is refused at the socket.
+    It granted trust to an endpoint that cannot be used.
+
+    What remains is one literal loopback endpoint. A name is an
+    indirection someone else can redefine — /etc/hosts for `localhost`,
+    the network for a service name — which is tolerable when choosing
+    where to send a SELECT and not when choosing what to DROP.
+    """
+
+    APPROVED = "postgresql+asyncpg://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test"
+
+    REFUSED_FOR_DESTRUCTION = [
+        "postgresql+asyncpg://postgres:postgres@test-db:5432/wallet_autopilot_test",
+        "postgresql+asyncpg://postgres:postgres@test-db:5433/wallet_autopilot_test",
+        "postgresql+asyncpg://postgres:postgres@localhost:5433/wallet_autopilot_test",
+        "postgresql+asyncpg://postgres:postgres@[::1]:5433/wallet_autopilot_test",
+        "postgresql+asyncpg://postgres:postgres@db:5432/wallet_autopilot_test",
+        "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/wallet_autopilot",
+    ]
+
+    @staticmethod
+    def _bootstrap():
+        import importlib.util
+
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))),
+            "..", "scripts", "bootstrap_test_db.py",
+        )
+        spec = importlib.util.spec_from_file_location("bootstrap_p1", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @pytest.mark.parametrize("url", REFUSED_FOR_DESTRUCTION)
+    def test_validator_refuses_every_non_literal_endpoint(self, url):
+        with pytest.raises(UnsafeTestDatabase):
+            assert_local_test_endpoint(url)
+
+    @pytest.mark.parametrize("url", REFUSED_FOR_DESTRUCTION)
+    def test_reset_opens_no_connection_for_them(self, monkeypatch, url):
+        """The real _reset, with the engine factory as a landmine."""
+        import asyncio
+
+        module = self._bootstrap()
+
+        def landmine(*args, **kwargs):
+            raise AssertionError(
+                f"_reset opened a connection to {redact(url)} — "
+                "pg_terminate_backend and DROP DATABASE were next"
+            )
+
+        monkeypatch.setattr(module, "create_async_engine", landmine)
+        loop = asyncio.new_event_loop()
+        try:
+            with pytest.raises((UnsafeTestDatabase, UnsafeDatabaseName)):
+                loop.run_until_complete(module._reset(url))
+        finally:
+            loop.close()
+
+    @pytest.mark.parametrize("url", REFUSED_FOR_DESTRUCTION)
+    def test_admin_url_refuses_them_directly(self, url):
+        """The gate itself, not only through _reset."""
+        module = self._bootstrap()
+        with pytest.raises((UnsafeTestDatabase, UnsafeDatabaseName)):
+            module._admin_url(url)
+
+    def test_the_compose_service_name_is_specifically_refused(self):
+        """Named explicitly: this was the P1."""
+        with pytest.raises(UnsafeTestDatabase) as caught:
+            assert_local_test_endpoint(
+                "postgresql+asyncpg://postgres:postgres@test-db:5432/wallet_autopilot_test"
+            )
+        assert "test-db" in str(caught.value)
+
+    def test_localhost_is_refused_for_destruction_but_allowed_to_connect(self):
+        """The deliberate asymmetry, stated as a test.
+
+        `localhost` is verified reachable, so the suite may connect
+        through it; a redefined name costs a confusing failure. It may not
+        be dropped through, where the same redefinition costs a database.
+        """
+        url = "postgresql+asyncpg://postgres:postgres@localhost:5433/wallet_autopilot_test"
+        assert_local_connection_endpoint(url)          # permitted
+        with pytest.raises(UnsafeTestDatabase):        # never droppable
+            assert_local_test_endpoint(url)
+
+    def test_the_literal_endpoint_remains_accepted(self):
+        assert_local_test_endpoint(self.APPROVED)
+        module = self._bootstrap()
+        admin, target = module._admin_url(self.APPROVED)
+        assert target == "wallet_autopilot_test"
+        assert admin.endswith("/postgres")
+
+    @pytest.mark.parametrize("env", [
+        {},
+        {"WALLET_AUTOPILOT_ACCEPTANCE": "0"},
+        {"WALLET_AUTOPILOT_ACCEPTANCE": "1"},
+        {"WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION": "1"},
+        {"WALLET_AUTOPILOT_ACCEPTANCE": "1",
+         "WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION": "1"},
+    ])
+    def test_the_decision_is_identical_in_every_environment(
+        self, monkeypatch, env
+    ):
+        """P0 invariant, re-asserted against the narrowed allowlist."""
+        for key in ("WALLET_AUTOPILOT_ACCEPTANCE",
+                    "WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION"):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        assert_local_test_endpoint(self.APPROVED)          # still accepted
+        for url in self.REFUSED_FOR_DESTRUCTION:           # still refused
+            with pytest.raises(UnsafeTestDatabase):
+                assert_local_test_endpoint(url)
+
+    def test_the_destructive_set_is_exactly_one_endpoint(self):
+        from tests.database import APPROVED_DESTRUCTIVE_ENDPOINTS
+
+        assert APPROVED_DESTRUCTIVE_ENDPOINTS == frozenset({
+            ("127.0.0.1", 5433, "wallet_autopilot_test")
+        })
+
+    def test_no_dns_name_appears_in_the_destructive_set(self):
+        """Structural: every destructive host must be a literal IP."""
+        import ipaddress
+
+        from tests.database import APPROVED_DESTRUCTIVE_ENDPOINTS
+
+        for host, _, _ in APPROVED_DESTRUCTIVE_ENDPOINTS:
+            ipaddress.ip_address(host)   # raises if it is a DNS name
