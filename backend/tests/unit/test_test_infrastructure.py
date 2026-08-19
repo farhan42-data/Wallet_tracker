@@ -1356,3 +1356,224 @@ class TestDestructiveAllowlistIsLiteralLoopbackOnly:
 
         for host, _, _ in APPROVED_DESTRUCTIVE_ENDPOINTS:
             ipaddress.ip_address(host)   # raises if it is a DNS name
+
+
+class TestRedactionNeverLeaks:
+    """redact() runs on error paths, so it must not leak what it hides.
+
+    The earlier version handled `scheme://user:password@host/db` and
+    returned anything without an `@` unchanged. So
+    `postgresql://host/db?password=SECRET` was printed verbatim, and even
+    a URL whose userinfo WAS masked still leaked a secret in its query
+    string. Both reproduced before the rewrite.
+
+    No real credential appears in these tests; SENTINEL is a marker whose
+    only job is to be absent from the output.
+    """
+
+    SENTINEL = "S3NT1NEL_NOT_A_REAL_SECRET"
+
+    @pytest.mark.parametrize("template", [
+        "postgresql+asyncpg://host:5432/db?password={s}",
+        "postgresql+asyncpg://host/db?sslpassword={s}",
+        "postgresql+asyncpg://host/db?token={s}",
+        "postgresql+asyncpg://host/db?api_key={s}",
+        "postgresql+asyncpg://host/db?apikey={s}",
+        "postgresql+asyncpg://host/db?secret={s}",
+        "postgresql+asyncpg://host/db?client_secret={s}",
+        "postgresql+asyncpg://host/db?authorization={s}",
+        "postgresql+asyncpg://host/db?sslkey={s}",
+        "postgresql+asyncpg://u:p@host/db?token={s}",
+        "postgresql+asyncpg://host/db?sslmode=require&password={s}",
+        "postgresql+asyncpg://host/db?password={s}&sslmode=require",
+        "postgresql+asyncpg://u:{s}@host/db",
+        "postgresql+asyncpg://u:{s}@host:5432/db?sslmode=require",
+    ])
+    def test_the_secret_never_appears(self, template):
+        url = template.format(s=self.SENTINEL)
+        assert self.SENTINEL not in redact(url), redact(url)
+
+    @pytest.mark.parametrize("key", ["PASSWORD", "Password", "PaSsWoRd",
+                                     "API_KEY", "Token"])
+    def test_key_matching_is_case_insensitive(self, key):
+        url = f"postgresql+asyncpg://host/db?{key}={self.SENTINEL}"
+        assert self.SENTINEL not in redact(url)
+
+    def test_percent_encoded_secrets_do_not_survive(self):
+        """An encoded value must not be decoded back into the output."""
+        encoded = "S3NT1NEL%5FNOT%5FA%5FREAL%5FSECRET"
+        url = f"postgresql+asyncpg://host/db?password={encoded}"
+        out = redact(url)
+        assert "S3NT1NEL" not in out, out
+
+    def test_a_secret_in_the_userinfo_of_a_query_url(self):
+        url = (f"postgresql+asyncpg://user:{self.SENTINEL}@host:5432/db"
+               f"?sslmode=require&token={self.SENTINEL}")
+        out = redact(url)
+        assert self.SENTINEL not in out
+        assert "user" in out and "host" in out
+
+    def test_the_endpoint_survives_redaction(self):
+        """Diagnostics still have to identify the database."""
+        out = redact(
+            f"postgresql+asyncpg://postgres:{self.SENTINEL}"
+            "@127.0.0.1:5433/wallet_autopilot_test"
+        )
+        assert "127.0.0.1" in out
+        assert "5433" in out
+        assert "wallet_autopilot_test" in out
+        assert "postgres" in out
+        assert self.SENTINEL not in out
+
+    def test_non_secret_parameters_are_preserved(self):
+        out = redact("postgresql+asyncpg://host/db?sslmode=require&connect_timeout=5")
+        assert "sslmode" in out and "require" in out
+        assert "connect_timeout" in out
+
+    def test_ipv6_hosts_are_rendered_correctly(self):
+        out = redact(f"postgresql+asyncpg://u:{self.SENTINEL}@[::1]:5433/db")
+        assert "[::1]" in out
+        assert self.SENTINEL not in out
+
+    @pytest.mark.parametrize("bad", ["", "not-a-url", "postgresql+asyncpg://"])
+    def test_malformed_input_reveals_nothing(self, bad):
+        out = redact(bad)
+        assert isinstance(out, str)
+
+    def test_a_malformed_url_carrying_a_secret_is_not_echoed(self):
+        out = redact(f"postgresql+asyncpg://[bad-ipv6:5432/db?password={self.SENTINEL}")
+        assert self.SENTINEL not in out, out
+
+    def test_refusal_messages_do_not_leak(self):
+        """End to end: the guard's own error text is safe to print."""
+        url = (f"postgresql+asyncpg://postgres:{self.SENTINEL}"
+               "@prod.example.com:5432/wallet_autopilot")
+        with pytest.raises(UnsafeTestDatabase) as caught:
+            assert_local_test_endpoint(url)
+        assert self.SENTINEL not in str(caught.value)
+
+
+class TestRunnerLockLifecycle:
+    """Runners are not isolated from each other, only tests are.
+
+    Every run targets 127.0.0.1:5433/wallet_autopilot_test and drops it,
+    so two concurrent `./scripts/test-local.sh` invocations collide.
+    Verified before the lock existed: one runner's reset terminated
+    another's live connection mid-suite, surfacing as a DBAPIError
+    indistinguishable from a product bug.
+
+    The lock is an atomic `mkdir` plus a PID file — GNU flock is not
+    available on macOS. These tests drive the real shell functions.
+    """
+
+    @staticmethod
+    def _script():
+        return os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))),
+            "..", "scripts", "test-local.sh",
+        )
+
+    @staticmethod
+    def _lock_functions(lock_dir, timeout="1"):
+        """Just the locking half of the runner, callable in isolation."""
+        with open(os.path.abspath(TestRunnerLockLifecycle._script())) as handle:
+            source = handle.read()
+        start = source.index("LOCK_DIR=")
+        end = source.index("# 0 — Serialise")
+        # The slice also carries the runner's helper definitions, which
+        # reference variables set earlier in the real script.
+        return (
+            "set -euo pipefail\n"
+            'ROOT=/tmp\nBACKEND=/tmp\nPYTHON=python3\n'
+            'COMPOSE_FILE=/tmp/none.yml\nCONTAINER=none\nREADY_TIMEOUT=1\n'
+            f'WALLET_AUTOPILOT_TEST_LOCK="{lock_dir}"\n'
+            f'LOCK_TIMEOUT="{timeout}"\n'
+            + source[start:end]
+        )
+
+    @staticmethod
+    def _run(script_body, tmp_path):
+        import subprocess
+
+        return subprocess.run(
+            ["bash", "-c", script_body],
+            capture_output=True, text=True, timeout=120, cwd=str(tmp_path),
+        )
+
+    def test_the_lock_is_acquired_and_released(self, tmp_path):
+        lock = str(tmp_path / "run.lock")
+        body = self._lock_functions(lock) + '\nacquire_lock\necho ACQUIRED\n'
+        result = self._run(body, tmp_path)
+        assert "ACQUIRED" in result.stdout, result.stderr
+        assert not os.path.exists(lock), "the EXIT trap did not release the lock"
+
+    def test_a_second_runner_is_refused_deterministically(self, tmp_path):
+        """Held by a LIVE process, so it must not be reclaimed as stale."""
+        lock = str(tmp_path / "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as handle:
+            handle.write(str(os.getpid()))       # this test process: alive
+
+        body = self._lock_functions(lock, timeout="1") + "\nacquire_lock\n"
+        result = self._run(body, tmp_path)
+        assert result.returncode == 75, (
+            f"expected EX_TEMPFAIL, got {result.returncode}: {result.stderr}"
+        )
+        assert "cannot proceed in parallel" in result.stderr
+        assert os.path.exists(lock), "a peer's live lock was deleted"
+
+    def test_a_stale_lock_is_reclaimed(self, tmp_path):
+        """A crash must not leave a permanently unusable lock."""
+        lock = str(tmp_path / "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as handle:
+            handle.write("999999")               # not a running process
+
+        body = self._lock_functions(lock) + '\nacquire_lock\necho ACQUIRED\n'
+        result = self._run(body, tmp_path)
+        assert "ACQUIRED" in result.stdout, result.stderr
+        assert "reclaiming stale lock" in result.stdout
+
+    def test_a_lock_with_no_pid_file_does_not_deadlock_forever(self, tmp_path):
+        """Defensive: a half-created lock still times out rather than hangs."""
+        lock = str(tmp_path / "run.lock")
+        os.makedirs(lock)
+        body = self._lock_functions(lock, timeout="1") + "\nacquire_lock\n"
+        result = self._run(body, tmp_path)
+        assert result.returncode == 75
+
+    def test_failure_after_acquiring_still_releases(self, tmp_path):
+        lock = str(tmp_path / "run.lock")
+        body = (self._lock_functions(lock)
+                + '\nacquire_lock\nfalse\n')      # non-zero exit under set -e
+        result = self._run(body, tmp_path)
+        assert result.returncode != 0
+        assert not os.path.exists(lock), "a failing run left the lock behind"
+
+    def test_a_non_holder_never_deletes_a_peers_lock(self, tmp_path):
+        """LOCK_HELD guards the release, so a refused run cannot free it."""
+        lock = str(tmp_path / "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as handle:
+            handle.write(str(os.getpid()))
+
+        body = self._lock_functions(lock, timeout="1") + "\nacquire_lock\n"
+        self._run(body, tmp_path)
+        assert os.path.exists(lock)
+
+    def test_the_runner_locks_the_whole_lifecycle(self):
+        """The lock must be taken before Docker, reset and pytest.
+
+        Locking only the reset would still let a peer drop the database
+        while this run's pytest was using it — the failure that was
+        actually reproduced.
+        """
+        with open(os.path.abspath(self._script())) as handle:
+            source = handle.read()
+
+        acquire = source.index("\nacquire_lock\n")
+        for later in ("docker compose -f", "bootstrap_test_db.py", "-m pytest"):
+            assert source.index(later) > acquire, (
+                f"{later!r} happens before the lock is acquired"
+            )

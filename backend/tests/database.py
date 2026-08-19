@@ -204,16 +204,72 @@ def assert_collection_permitted(paths) -> None:
     )
 
 
+#: Query parameters that carry credentials. PostgreSQL and its drivers
+#: accept several, and a connection string is a place people put secrets.
+_SECRET_QUERY_KEYS = frozenset({
+    "password", "passwd", "pwd", "sslpassword", "token", "access_token",
+    "api_key", "apikey", "key", "secret", "client_secret", "auth",
+    "authorization", "sslkey", "sslcert",
+})
+
+
 def redact(url: str) -> str:
-    """A URL safe to print: identity without the password."""
-    if "://" not in url:
-        return url
-    scheme, rest = url.split("://", 1)
-    if "@" in rest:
-        creds, host = rest.rsplit("@", 1)
-        user = creds.split(":", 1)[0]
-        return f"{scheme}://{user}:****@{host}"
-    return url
+    """A representation safe to print: the endpoint, and nothing secret.
+
+    Used on error paths, so it must not become the thing that leaks the
+    credential it was called to hide.
+
+    An earlier version only handled `scheme://user:password@host/db` and
+    returned anything without an `@` unchanged — so
+    `postgresql://host/db?password=SECRET` was emitted verbatim, and even
+    a URL whose userinfo was correctly masked still leaked a secret in
+    its query string.
+
+    Rebuilt from parsed components rather than patched with string
+    surgery: scheme, user, host, port and path identify an endpoint,
+    which is all a diagnostic needs. Secret-bearing query parameters are
+    replaced with a marker, and a parameter that cannot be parsed is
+    dropped rather than guessed at.
+    """
+    if not isinstance(url, str) or "://" not in url:
+        return url if isinstance(url, str) else repr(url)
+
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        # Unparseable: reveal only the scheme, never the remainder.
+        scheme = url.split("://", 1)[0]
+        return f"{scheme}://<unparseable-url>"
+
+    if not host:
+        scheme = url.split("://", 1)[0]
+        return f"{scheme}://<unparseable-url>"
+
+    authority = host
+    if ":" in host:                      # IPv6 literal
+        authority = f"[{host}]"
+    if parts.port:
+        authority = f"{authority}:{parts.port}"
+    if parts.username:
+        # The password is never echoed, whatever it contains.
+        authority = f"{parts.username}:****@{authority}"
+
+    safe = f"{parts.scheme}://{authority}{parts.path}"
+
+    if parts.query:
+        from urllib.parse import parse_qsl, urlencode
+
+        kept = []
+        for key, value in parse_qsl(parts.query, keep_blank_values=True):
+            if key.lower() in _SECRET_QUERY_KEYS:
+                kept.append((key, "****"))
+            else:
+                kept.append((key, value))
+        if kept:
+            safe = f"{safe}?{urlencode(kept)}"
+
+    return safe
 
 
 def parse_endpoint(url: str) -> tuple:

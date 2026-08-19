@@ -4,7 +4,7 @@
 repository is a historical specification. Where they disagree with this
 file, this file is correct.
 
-Last updated: 2026-08-19 — Phase G2-B I/L verified; local regression infrastructure hardened
+Last updated: 2026-08-19 — Phase G2-B I/L verified; test infrastructure hardened (archive, runner lock, redaction)
 
 ---
 
@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **887 collected, 887 passed, 0 skipped, 0 failed, 0 errors, exit 0, 35.64s** (2026-08-19 09:37:20–09:37:59 PKT) — repeated from a second reset database: 887 passed, 35.64s, exit 0, zero residue both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **945 collected, 945 passed, 0 skipped, 0 failed, 0 errors, exit 0, 42.87s** (2026-08-19 12:16:02–12:16:49 PKT) — repeated from a second reset database: 945 passed, 41.99s, exit 0, zero residue both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,14 +108,15 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 887/887, 0 failed, 0 errors, exit 0, **35.64s**; repeated **35.64s**, zero residue both times; clean under `-W error::DeprecationWarning` |
+| Current-tree local full regression | **PASS** — 945/945, 0 failed, 0 errors, exit 0, **42.87s**; repeated **41.99s**, zero residue both times; clean under `-W error::DeprecationWarning` |
+| Latest commit | `0d72103` + this phase — see GIT |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 179.6ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes` |
-| Latest commit | see GIT below |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 174.2ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes` |
+| Runner concurrency | whole-lifecycle lock (atomic `mkdir` + PID; GNU flock is absent on macOS) |
 
 Three database roles are now distinct: local development (`:5432`), local
 test (`:5433`, disposable, tmpfs), and Supabase (acceptance / migration /
@@ -179,10 +180,11 @@ The two questions are now separate functions:
 | Which database may the suite CONNECT to? | `assert_safe_for_tests` | yes, by design |
 | Which database may be DROPPED? | `assert_local_test_endpoint` | **never** |
 
-`assert_local_test_endpoint` reads no environment variable at all — no
-`acceptance_mode()`, no `os.getenv`, no `os.environ` — so its verdict is
-a pure function of the URL it is handed and cannot be widened by any
-caller, flag or ambient state. A regression asserts that property
+`assert_local_test_endpoint` performs **environment-independent
+destructive endpoint validation whose decision is determined by the
+supplied URL and fixed repository policy**. It reads no environment
+variable at all — no `acceptance_mode()`, no `os.getenv`, no
+`os.environ` — so no caller, flag or ambient state can widen it. A regression asserts that property
 directly, alongside behavioural proof that the same seven unsafe targets
 are refused identically with the flag unset, set to `0`, set to `1`, and
 with both switches on, and that `_reset()` never opens a connection for
@@ -267,6 +269,42 @@ verified directly. The production constraint was **not** changed; the
 namespace removes its own audit rows before deleting its user, and a
 regression asserts both the cleanup and the constraint's delete rule, so
 a future schema change surfaces deliberately.
+
+**Three further infrastructure defects, found by review and fixed
+(2026-08-19).** Each was reproduced before being changed.
+
+1. *Archive verification failed OPEN.* `make-archive.sh` used
+   `unzip -Z1 "$OUT" | grep -qE "$FORBIDDEN"` under `set -o pipefail`.
+   `grep -q` exits at the first match, `unzip` takes SIGPIPE and returns
+   141, pipefail makes the pipeline non-zero, and the refusal branch is
+   skipped — so the check silently passed *precisely when a forbidden
+   file was present and sorted early*, and `.env` sorts early.
+   Reproduced: `unzip=141, grep=0`, verdict "CLEAN", exit 0, on an
+   archive containing `.env`. The listing is now written to a file and
+   fully consumed, `unzip`'s status is checked separately, every
+   offender is reported, and the coverage extends to `.env.local`,
+   `.env.production`, `.env.staging` and more. 22 adversarial tests build
+   controlled archives — including the exact failing shape, forbidden
+   entry first with a listing larger than the pipe buffer — and assert no
+   file *contents* are ever printed.
+
+2. *Concurrent runners raced.* Namespaces isolate tests, not runners:
+   every run targets the same endpoint and drops it. Reproduced: one
+   runner's reset terminated another's live connection mid-suite,
+   surfacing as a `DBAPIError` indistinguishable from a product bug. A
+   whole-lifecycle lock now spans Docker check, readiness, reset,
+   migrations and pytest. Released on normal exit, failure, SIGINT and
+   SIGTERM; a lock whose owner is dead is reclaimed, so a `kill -9`
+   cannot leave a permanently unusable one. A second runner exits 75
+   (EX_TEMPFAIL) rather than corrupting the first.
+
+3. *`redact()` leaked query-string secrets.* It handled
+   `scheme://user:password@host/db` and returned anything without an `@`
+   unchanged, so `postgresql://host/db?password=SECRET` was printed
+   verbatim on error paths — and a URL whose userinfo *was* masked still
+   leaked via its query string. Rebuilt from parsed components; secret
+   query keys are masked case-insensitively, unparseable URLs reveal only
+   the scheme, and the endpoint remains identifiable for diagnostics.
 
 ---
 
