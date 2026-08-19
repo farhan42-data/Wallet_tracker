@@ -45,7 +45,7 @@ isolation. It now runs locally.
 
     ./scripts/test-local.sh          # the ordinary regression
 
-- **1246 tests, ~81s**, twice consecutively from a reset database, zero
+- **1255 tests, ~85s**, twice consecutively from a reset database, zero
   residue verified by query, clean under `-W error::DeprecationWarning`.
 - Local test database: PostgreSQL 16.15 at
   `127.0.0.1:5433/wallet_autopilot_test`, disposable, tmpfs, dropped and
