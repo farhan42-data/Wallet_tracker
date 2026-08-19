@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1284 collected, 1284 passed, 0 skipped, 0 failed, 0 errors, exit 0, 88.75s** (2026-08-19 16:26:44–16:28:16 PKT) — repeated from a second reset database: 1284 passed, 87.48s, exit 0, zero residue verified by query both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1299 collected, 1299 passed, 0 skipped, 0 failed, 0 errors, exit 0, 92.75s** (2026-08-19 16:44:05–16:45:40 PKT) — repeated from a second reset database: 1299 passed, 91.56s, exit 0, zero residue verified by query both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,14 +108,14 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 1284/1284, 0 failed, 0 errors, 0 skipped, exit 0, **88.75s**; repeated **87.48s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
+| Current-tree local full regression | **PASS** — 1299/1299, 0 failed, 0 errors, 0 skipped, exit 0, **92.75s**; repeated **91.56s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
 | Latest commit | `0d72103` + this phase — see GIT |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 176.2ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 174.2ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
 | Runner concurrency | whole-lifecycle lock — `scripts/testlock.py`, one `O_CREAT\|O_EXCL` write carrying the owner PID |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -393,8 +393,18 @@ explicitly here.
 
 **The distributable archive** is whatever `./scripts/make-archive.sh`
 produces. It is built from `git archive HEAD`, so untracked and ignored
-files cannot appear in it by construction. Verified on the final tree
-(commit `e273eb4`), 244 members:
+files cannot appear in it by construction.
+
+Evidence lineage — each row is what was actually executed against that
+tree, not carried forward:
+
+| Commit | What it established |
+|---|---|
+| `e273eb4` | **historical** — interpreter pinning: hostile-PATH and missing-venv proofs, and the 244-member artifact inspection as of that tree |
+| `0138388` | placeholder detection by form rather than vocabulary; 24 placeholder tests; self-scan of 244 members with zero false positives |
+| **current HEAD** | **current archive verification** — every check below re-executed against the committed tree after the TEXT_SUFFIXES correction |
+
+Current artifact verification, 244 members:
 
 | Check | Result |
 |---|---|
@@ -407,6 +417,20 @@ files cannot appear in it by construction. Verified on the final tree
 | content scanner executed | **yes** — proven by planting a PEM key in a clone's HEAD and observing `config.json [pem-private-key]` |
 | hostile PATH replaces the scanner | **no** — a fake `python3` first in PATH is never consulted |
 | missing `backend/venv` | **fails closed** — refuses, produces no archive |
+| every member scanned | **yes** — no file-type filter; see the note below |
+
+**Scan coverage (corrected).** The scanner appeared to filter by
+extension, but the tuple ended in `""` and `endswith("")` is always true,
+so it already scanned everything while the comment claimed binaries were
+skipped. Investigated rather than assumed: the archive is source only
+(195 files, no binaries); a credential planted in `Dockerfile`,
+`.gitignore`, `script.py.mako` or a `.lock` file is detected today and
+would **not** be under an extension allowlist; and binary content
+produces zero false positives (256KB random bytes, a PNG-like blob, a
+zero-filled file, 200KB of high-entropy base64). The behaviour was right
+and the comment was wrong, so the filter was removed and the policy made
+explicit. An extension allowlist is the same enumeration failure that
+already bit the `.env` suffix list and the credential-name list.
 
 **A working-directory ZIP is not that**, and must never be shared. Zipping
 the working tree captures `.env`, `backend/.env`, `venv/`,

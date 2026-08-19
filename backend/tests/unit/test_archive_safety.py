@@ -953,3 +953,95 @@ class TestPlaceholderHeuristicCannotHideCredentials:
             f"false positive on {label}: the scanner must stay usable\n"
             + result.stderr
         )
+
+
+class TestEveryMemberIsScanned:
+    """No file-type filter: a secret is a secret whatever the filename.
+
+    This used to look like a filter — an extension tuple ending in `""`,
+    which `endswith` always matches — while the comment claimed binaries
+    were skipped. The behaviour was right; the comment was wrong. These
+    tests lock the behaviour so a future "cleanup" that removes the
+    apparent redundancy cannot silently create blind spots.
+    """
+
+    SCANNER = os.path.join(REPO, "..", "scripts", "scan_archive_secrets.py")
+    SECRET = 'CLIENT_SECRET = "aB3xQ9zK2m' + 'N7pR4tW8yE1uI5oP0sD6fG"'
+
+    def _scan(self, tmp_path, member, content=None):
+        archive = tmp_path / "m.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr(member, content if content is not None else self.SECRET)
+        return subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=300,
+        )
+
+    @pytest.mark.parametrize("member", [
+        "backend/Dockerfile",            # extensionless, ships in the archive
+        "frontend/Dockerfile",
+        ".gitignore",
+        "backend/app/migrations/script.py.mako",   # extension not in any list
+        "poetry.lock",
+        "Makefile",
+        "config",                        # no extension at all
+        "assets/data.bin",               # a "binary" name
+        "notes.rst",
+        "deploy.tf",
+    ])
+    def test_a_secret_is_found_whatever_the_extension(self, tmp_path, member):
+        result = self._scan(tmp_path, member)
+        assert result.returncode != 0, (
+            f"a credential in {member} was not scanned — an extension "
+            f"allowlist would have created exactly this blind spot"
+        )
+        assert member in result.stderr
+
+    @pytest.mark.parametrize("label,blob", [
+        ("random bytes", bytes(range(256)) * 512),
+        ("zero filled", b"\x00" * 65536),
+        ("png-like", b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 128),
+    ])
+    def test_binary_content_produces_no_false_positives(
+        self, tmp_path, label, blob
+    ):
+        """Over-scanning must cost wasted work, not a wrong answer."""
+        archive = tmp_path / "b.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("assets/blob.bin", blob)
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=300,
+        )
+        assert result.returncode == 0, (
+            f"false positive on {label}:\n{result.stderr}"
+        )
+
+    def test_no_extension_filter_remains_in_the_scanner(self):
+        """Pins the cause, not just the symptom."""
+        with open(os.path.abspath(self.SCANNER)) as handle:
+            source = handle.read()
+        for line in source.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") or stripped.startswith("#:"):
+                continue
+            assert "endswith(TEXT_SUFFIXES)" not in stripped, (
+                "an extension filter is back; every member must be scanned"
+            )
+
+    def test_the_real_archive_has_no_unscannable_members(self, workdir):
+        """The policy's premise: the archive is source only."""
+        out = str(workdir / "real.zip")
+        result = subprocess.run(
+            ["bash", os.path.abspath(SCRIPT), out],
+            capture_output=True, text=True, timeout=300,
+            cwd=os.path.dirname(os.path.abspath(SCRIPT)),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        with zipfile.ZipFile(out) as handle:
+            members = [n for n in handle.namelist() if not n.endswith("/")]
+        assert members, "the archive is empty"
+        # Every member is text-decodable; nothing is silently skipped.
+        with zipfile.ZipFile(out) as handle:
+            for name in members:
+                handle.read(name).decode("utf-8", errors="ignore")

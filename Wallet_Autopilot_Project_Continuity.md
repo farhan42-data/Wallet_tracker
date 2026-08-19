@@ -45,7 +45,7 @@ isolation. It now runs locally.
 
     ./scripts/test-local.sh          # the ordinary regression
 
-- **1284 tests, ~89s**, twice consecutively from a reset database, zero
+- **1299 tests, ~93s**, twice consecutively from a reset database, zero
   residue verified by query, clean under `-W error::DeprecationWarning`.
 - Local test database: PostgreSQL 16.15 at
   `127.0.0.1:5433/wallet_autopilot_test`, disposable, tmpfs, dropped and
@@ -95,9 +95,12 @@ than producing something unverified.
 be committed.
 
 **Two artifacts, only one shareable.** `./scripts/make-archive.sh`
-produces the distributable archive — verified on commit `e273eb4` to
-contain no `.env*` except `.env.example`, no `venv`, `node_modules`,
-`__MACOSX` or `.git`, no key material, with exec bits preserved. A ZIP of
+produces the distributable archive — verified against the current
+committed tree to contain no `.env*` except `.env.example`, no `venv`,
+`node_modules`, `__MACOSX` or `.git`, no key material, with exec bits
+preserved. (`e273eb4` is where the interpreter-pinning evidence was
+produced; `0138388` hardened placeholder detection. Archive claims here
+refer to the current HEAD.) A ZIP of
 the working directory is **not** that: it captures `.env`,
 `backend/.env`, `venv/`, `node_modules/` and `.git/`, and must never be
 shared. Every ZIP reviewed during these phases was a working copy, which
