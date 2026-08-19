@@ -180,12 +180,14 @@ def scan_archive(path: str) -> list:
 
             try:
                 if info.file_size <= MAX_MEMBER_BYTES:
-                    chunks = [archive.read(name).decode("utf-8", errors="ignore")]
+                    chunks = iter([archive.read(name).decode("utf-8", errors="ignore")])
                 else:
                     # Streamed with overlap so a pattern spanning a chunk
                     # boundary is still found. Nothing is skipped for
-                    # being large.
-                    chunks = list(_stream_chunks(archive, name))
+                    # being large, and the generator is consumed lazily —
+                    # materialising it would hold the whole member in
+                    # memory and defeat the point of streaming.
+                    chunks = _stream_chunks(archive, name)
             except Exception as exc:
                 # Fail closed: a member that cannot be read is not cleared.
                 findings.append((name, f"unreadable-member:{type(exc).__name__}"))

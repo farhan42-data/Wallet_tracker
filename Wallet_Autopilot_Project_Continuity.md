@@ -45,7 +45,7 @@ isolation. It now runs locally.
 
     ./scripts/test-local.sh          # the ordinary regression
 
-- **1255 tests, ~85s**, twice consecutively from a reset database, zero
+- **1260 tests, ~87s**, twice consecutively from a reset database, zero
   residue verified by query, clean under `-W error::DeprecationWarning`.
 - Local test database: PostgreSQL 16.15 at
   `127.0.0.1:5433/wallet_autopilot_test`, disposable, tmpfs, dropped and
@@ -82,8 +82,12 @@ Archives come only from `./scripts/make-archive.sh`. It builds from
 `git archive HEAD`, excludes every path component beginning with `.env`
 (files and directories) except `.env.example`, and content-scans members
 for secrets under innocent filenames — streaming large ones rather than
-skipping them. The scanner is extracted from HEAD, not the working tree,
-and its interpreter is not selectable by environment: both were bypasses.
+skipping them. The scanner is extracted from HEAD, not the working tree; its
+interpreter is an absolute path inside the repository with no PATH
+fallback. All three were bypasses — environment variable, working-tree
+source, and a fake `python3` earlier in PATH. Building an archive
+therefore requires `backend/venv`; without it the script refuses rather
+than producing something unverified.
 `.gitignore` now matches the same policy, so what cannot ship also cannot
 be committed. **A hand-made ZIP of the working directory contains `.env`
 and is not safe to share.**

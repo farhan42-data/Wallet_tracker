@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1255 collected, 1255 passed, 0 skipped, 0 failed, 0 errors, exit 0, 85.12s** (2026-08-19 14:57:40–14:59:08 PKT) — repeated from a second reset database: 1255 passed, 84.62s, exit 0, zero residue verified by query both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1260 collected, 1260 passed, 0 skipped, 0 failed, 0 errors, exit 0, 86.63s** (2026-08-19 15:44:49–15:46:19 PKT) — repeated from a second reset database: 1260 passed, 85.98s, exit 0, zero residue verified by query both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,14 +108,14 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 1255/1255, 0 failed, 0 errors, 0 skipped, exit 0, **85.12s**; repeated **84.62s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
+| Current-tree local full regression | **PASS** — 1260/1260, 0 failed, 0 errors, 0 skipped, exit 0, **86.63s**; repeated **85.98s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
 | Latest commit | `0d72103` + this phase — see GIT |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 177.5ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 177.0ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
 | Runner concurrency | whole-lifecycle lock — `scripts/testlock.py`, one `O_CREAT\|O_EXCL` write carrying the owner PID |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -344,6 +344,7 @@ mechanism that decides what leaves the machine.
 | P1-E | Text members over 2 MB were skipped — fail-open for a security scanner | Streamed in 1 MB chunks with 8 KB overlap so a match cannot fall between chunks; unreadable members are reported, not skipped |
 | P1-F | `.gitignore` covered four `.env` variants; `.env.production.local`, `.env.development*`, `.env.test*`, `.env.staging.local` and `.envrc` were all committable | `.env*` ignored with `!.env.example`; `.p12`, `.pfx`, `id_rsa`, `id_ed25519` added |
 | P2 | `mktemp -t` is BSD-only and fails on GNU | Portable `mktemp "${TMPDIR:-/tmp}/…XXXXXX"` |
+| P1-G2 | The scanner SOURCE was HEAD-pinned but its EXECUTOR was not: `command -v python3` meant a fake `python3` first in PATH made the script report an archive containing a PEM key as verified, exit 0. Reproduced | **fixed** — absolute interpreter inside the repository, no fallback; a missing venv refuses the archive rather than producing an unverified one |
 
 The first version of the P1-D rule was **too broad** and flagged 23
 legitimate application files, so no archive could be built at all —

@@ -134,12 +134,27 @@ fi
 #     possibly-modified working-tree scanner would let an uncommitted
 #     edit weaken the scan of committed content. Extracting it from the
 #     same revision keeps the two aligned by construction.
-if [ -x "$ROOT/backend/venv/bin/python" ]; then
-  SCANNER_PYTHON="$ROOT/backend/venv/bin/python"
-elif command -v python3 >/dev/null 2>&1; then
-  SCANNER_PYTHON="$(command -v python3)"
-else
-  echo "REFUSING: no Python interpreter available to run the content scan." >&2
+#     The interpreter is an ABSOLUTE path inside the repository, and
+#     there is no fallback. `command -v python3` was one: a fake
+#     `python3` that exits 0, placed first in PATH, made the script
+#     report an archive containing a PEM private key as verified.
+#     Reproduced before this was changed. Pinning the scanner SOURCE to
+#     HEAD achieves nothing if the caller still chooses what executes it.
+#
+#     Refusing is the correct outcome when the venv is absent: an
+#     unverified archive must not be produced, and this project already
+#     requires that venv to run its tests.
+SCANNER_PYTHON="$ROOT/backend/venv/bin/python"
+if [ ! -x "$SCANNER_PYTHON" ]; then
+  echo "REFUSING: the content scanner's interpreter is missing:" >&2
+  echo "  $SCANNER_PYTHON" >&2
+  echo >&2
+  echo "The archive is only safe to share if it was actually scanned, and" >&2
+  echo "the interpreter is deliberately not taken from PATH — a fake" >&2
+  echo "python3 earlier in PATH would silently pass every archive." >&2
+  echo >&2
+  echo "Create the virtualenv first:" >&2
+  echo "  python3 -m venv backend/venv && backend/venv/bin/pip install -r backend/requirements.txt" >&2
   rm -f "$OUT"
   exit 1
 fi

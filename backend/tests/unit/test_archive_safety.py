@@ -415,6 +415,7 @@ class TestScannerCannotBeDisabledByEnvironment:
             shutil.copy(os.path.join(real_scripts, name), repo / "scripts" / name)
         os.chmod(repo / "scripts" / "make-archive.sh", 0o755)
 
+        (repo / ".gitignore").write_text("backend/venv/\n")
         subprocess.run(["git", "init", "-q", "."], cwd=repo, check=True)
         subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
         subprocess.run(
@@ -422,6 +423,15 @@ class TestScannerCannotBeDisabledByEnvironment:
              "commit", "-qm", "fixture"],
             cwd=repo, check=True,
         )
+
+        # make-archive.sh requires the repository's own interpreter and
+        # will not fall back to PATH, so the fixture must provide one.
+        # A REAL interpreter: the macOS /usr/bin/python3 stub fails with
+        # an xcode-select error and would make these tests pass for the
+        # wrong reason.
+        venv_bin = repo / "backend" / "venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        os.symlink(sys.executable, venv_bin / "python")
         return repo
 
     def _make(self, repo, out, env_extra=None):
@@ -747,3 +757,124 @@ class TestScannerIsNotNoisy:
         )
         assert result.returncode != 0, "quieting the scanner made it blind"
         assert value not in (result.stdout + result.stderr)
+
+
+class TestScannerExecutorCannotBeReplacedViaPath:
+    """The scanner SOURCE is pinned to HEAD; its EXECUTOR must be too.
+
+    `command -v python3` was a fallback interpreter lookup. A fake
+    `python3` that exits 0, placed first in PATH, made the script report
+    an archive containing a PEM private key as verified — reproduced
+    before this was changed. Pinning the source to HEAD achieves nothing
+    if the caller still chooses what runs it.
+
+    The interpreter is now an absolute path inside the repository with no
+    fallback: if it is missing, the archive is refused rather than
+    produced unverified.
+    """
+
+    @staticmethod
+    def _fake_python3(tmp_path):
+        """An 'interpreter' that approves everything without reading it."""
+        directory = tmp_path / "fakebin"
+        directory.mkdir()
+        fake = directory / "python3"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        return str(directory)
+
+    @staticmethod
+    def _repo(tmp_path, with_secret=True, with_venv=True):
+        repo = tmp_path / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        (repo / ".gitignore").write_text("backend/venv/\n")
+
+        if with_secret:
+            marker = "-----BEGIN " + "RSA PRIVATE KEY" + "-----"
+            (repo / "config.json").write_text(f"{marker}\nMIIEowIBAAKCAQEA0000\n")
+
+        real_scripts = os.path.dirname(os.path.abspath(SCRIPT))
+        for name in ("make-archive.sh", "scan_archive_secrets.py"):
+            shutil.copy(os.path.join(real_scripts, name), repo / "scripts" / name)
+        os.chmod(repo / "scripts" / "make-archive.sh", 0o755)
+
+        subprocess.run(["git", "init", "-q", "."], cwd=repo, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t",
+             "commit", "-qm", "fixture"], cwd=repo, check=True,
+        )
+
+        if with_venv:
+            # A REAL interpreter — the macOS /usr/bin/python3 stub fails
+            # with an xcode-select error and would make these tests pass
+            # for the wrong reason.
+            venv_bin = repo / "backend" / "venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            os.symlink(sys.executable, venv_bin / "python")
+        return repo
+
+    def _run(self, repo, out, path_prefix=None):
+        env = dict(os.environ)
+        if path_prefix:
+            env["PATH"] = f"{path_prefix}:{env['PATH']}"
+        return subprocess.run(
+            ["bash", str(repo / "scripts" / "make-archive.sh"), str(out)],
+            capture_output=True, text=True, timeout=300, cwd=str(repo), env=env,
+        )
+
+    def test_a_fake_python3_in_path_cannot_approve_a_secret(self, tmp_path):
+        """The reported P1, as a permanent regression."""
+        repo = self._repo(tmp_path)
+        out = tmp_path / "b.zip"
+        result = self._run(repo, out, self._fake_python3(tmp_path))
+
+        assert result.returncode != 0, (
+            "a fake python3 in PATH approved an archive containing a PEM "
+            f"private key:\n{result.stdout}"
+        )
+        assert not out.exists(), "an unverified archive was left on disk"
+        assert "config.json" in result.stderr
+
+    def test_the_real_scanner_runs_despite_a_hostile_path(self, tmp_path):
+        """Not merely refused — the genuine scan produced the finding."""
+        repo = self._repo(tmp_path)
+        result = self._run(repo, tmp_path / "c.zip", self._fake_python3(tmp_path))
+        assert "pem-private-key" in result.stderr, result.stderr
+
+    def test_a_clean_archive_still_succeeds_under_a_hostile_path(self, tmp_path):
+        """Quietness must not become refusal-of-everything."""
+        repo = self._repo(tmp_path, with_secret=False)
+        out = tmp_path / "d.zip"
+        result = self._run(repo, out, self._fake_python3(tmp_path))
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert out.exists()
+
+    def test_a_missing_interpreter_fails_closed(self, tmp_path):
+        """No venv: refuse rather than produce an unverified archive."""
+        repo = self._repo(tmp_path, with_secret=False, with_venv=False)
+        out = tmp_path / "e.zip"
+        result = self._run(repo, out, self._fake_python3(tmp_path))
+
+        assert result.returncode != 0, (
+            "an archive was produced with no interpreter to verify it"
+        )
+        assert not out.exists()
+        assert "interpreter is missing" in result.stderr
+
+    def test_no_path_lookup_remains_in_the_script(self):
+        """Pins the cause, not just the symptom.
+
+        A future refactor could reintroduce the fallback and still pass
+        the behavioural tests on a machine that happens to have a venv.
+        """
+        with open(os.path.abspath(SCRIPT)) as handle:
+            source = handle.read()
+        for line in source.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            assert "command -v python" not in stripped, (
+                f"the interpreter is being looked up in PATH again: {line}"
+            )
+            assert "which python" not in stripped, line
