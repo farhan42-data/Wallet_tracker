@@ -40,7 +40,7 @@ from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
 from app.models.base import Base  # noqa: E402
 import app.models  # noqa: F401,E402  (registers every table on Base)
 from tests.database import (  # noqa: E402
-    assert_safe_database_name, assert_safe_for_tests, parse_host, redact,
+    assert_local_test_endpoint, assert_safe_database_name, parse_host, redact,
     resolve_test_database_url,
 )
 
@@ -79,9 +79,14 @@ def _admin_url(url: str) -> tuple:
     # entry point would make the safety depend on the caller being
     # main() — a direct `_reset(url)` would sail past it.
     #
-    # The HOST first: pg_terminate_backend and DROP DATABASE against a
-    # remote instance are unrecoverable.
-    assert_safe_for_tests(url)
+    # assert_local_test_endpoint, NOT assert_safe_for_tests: the latter
+    # returns early in acceptance mode, because a read-only subset may
+    # legitimately connect to Supabase. Reusing it here meant setting
+    # WALLET_AUTOPILOT_ACCEPTANCE=1 made a DESTRUCTIVE primitive
+    # permissive — an ambient environment variable authorising DROP
+    # DATABASE on a remote host. The destructive validator takes no
+    # environment input at all.
+    assert_local_test_endpoint(url)
     parts = urlsplit(url)
     # Then the identifier. DROP/CREATE DATABASE cannot be parameterised,
     # so the name is validated against an allowlist rather than escaped —
@@ -169,7 +174,9 @@ def main() -> int:
     args = parser.parse_args()
 
     url = resolve_test_database_url()   # refuses anything non-local
-    assert_safe_for_tests(url)          # explicit, in case of future callers
+    # Explicit and independent of the resolver, so a future caller that
+    # supplies its own URL is still checked against the local-only list.
+    assert_local_test_endpoint(url)
     print(f"target: {redact(url)}  host={parse_host(url)}")
 
     if args.reset:

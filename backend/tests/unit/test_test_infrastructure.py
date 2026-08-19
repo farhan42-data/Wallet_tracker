@@ -23,6 +23,7 @@ from tests.database import (
     UnsafeDatabaseName,
     WrongRemoteTarget,
     assert_is_intended_supabase,
+    assert_local_test_endpoint,
     assert_safe_database_name,
     assert_collection_permitted,
     is_approved_remote_test,
@@ -1002,3 +1003,195 @@ class TestResetRefusesEveryUnsafeEndpoint:
                 )
         finally:
             loop.close()
+
+
+class TestDestructiveBoundaryIgnoresTheEnvironment:
+    """The destructive primitive must not be reachable via an env flag.
+
+    `assert_safe_for_tests` returns early in acceptance mode, because a
+    read-only subset may legitimately connect to Supabase. `_admin_url`
+    reused it, so `WALLET_AUTOPILOT_ACCEPTANCE=1` made a DESTRUCTIVE
+    primitive permissive: `_reset()` against a remote host reached
+    `create_async_engine`, one statement short of DROP DATABASE on a
+    machine nobody intended to touch.
+
+    The fix is structural rather than a patched condition. Two questions
+    that were conflated are now separate functions:
+
+      "which database may the suite CONNECT to"  → assert_safe_for_tests
+                                                    (mode-dependent)
+      "which database may be DROPPED"            → assert_local_test_endpoint
+                                                    (never mode-dependent)
+
+    The destructive validator reads no environment variable at all, so its
+    decision is a pure function of the URL it is handed. No caller, no
+    flag and no ambient state can widen it.
+    """
+
+    APPROVED = "postgresql+asyncpg://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test"
+
+    UNSAFE = [
+        "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/wallet_autopilot",
+        "postgresql+asyncpg://postgres:postgres@127.0.0.1:5433/arbitrary_db",
+        "postgresql+asyncpg://postgres:postgres@127.0.0.1:5434/wallet_autopilot_test",
+        "postgresql+asyncpg://postgres:postgres@localhost:5432/wallet_autopilot",
+        "postgresql+asyncpg://u:pw@prod.example.com:5432/wallet_autopilot_test",
+        "postgresql+asyncpg://postgres.abcdefghijklmnopqrst:pw"
+        "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres",
+        "postgresql+asyncpg://u:pw@db.someoneelse.example.org:5432/wallet_autopilot_test",
+    ]
+
+    @staticmethod
+    def _bootstrap():
+        import importlib.util
+
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))),
+            "..", "scripts", "bootstrap_test_db.py",
+        )
+        spec = importlib.util.spec_from_file_location("bootstrap_p0", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _assert_reset_refuses(self, url, monkeypatch):
+        """Call the REAL _reset and prove no connection is even opened."""
+        import asyncio
+
+        module = self._bootstrap()
+
+        def landmine(*args, **kwargs):
+            raise AssertionError(
+                f"_reset opened a connection to {redact(url)} — "
+                "pg_terminate_backend and DROP DATABASE were next"
+            )
+
+        monkeypatch.setattr(module, "create_async_engine", landmine)
+
+        loop = asyncio.new_event_loop()
+        try:
+            with pytest.raises((UnsafeTestDatabase, UnsafeDatabaseName)):
+                loop.run_until_complete(module._reset(url))
+        finally:
+            loop.close()
+
+    @pytest.mark.parametrize("url", UNSAFE)
+    def test_reset_refuses_unsafe_targets_in_acceptance_mode(
+        self, monkeypatch, url
+    ):
+        """The P0 itself: the flag must not unlock the destructive path."""
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+        self._assert_reset_refuses(url, monkeypatch)
+
+    @pytest.mark.parametrize("url", UNSAFE)
+    def test_reset_refuses_unsafe_targets_without_acceptance_mode(
+        self, monkeypatch, url
+    ):
+        monkeypatch.delenv("WALLET_AUTOPILOT_ACCEPTANCE", raising=False)
+        self._assert_reset_refuses(url, monkeypatch)
+
+    @pytest.mark.parametrize("url", UNSAFE)
+    def test_reset_refuses_unsafe_targets_with_both_switches(
+        self, monkeypatch, url
+    ):
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+        monkeypatch.setenv("WALLET_AUTOPILOT_ALLOW_REMOTE_MUTATION", "1")
+        self._assert_reset_refuses(url, monkeypatch)
+
+    @pytest.mark.parametrize("value", [None, "0", "1"])
+    def test_the_local_decision_is_identical_in_every_mode(
+        self, monkeypatch, value
+    ):
+        """Invariance, stated directly.
+
+        The same URL must produce the same destructive-safety verdict
+        regardless of the environment. If acceptance mode ever changes an
+        answer here, this fails.
+        """
+        if value is None:
+            monkeypatch.delenv("WALLET_AUTOPILOT_ACCEPTANCE", raising=False)
+        else:
+            monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", value)
+
+        # The approved endpoint stays approved...
+        assert_local_test_endpoint(self.APPROVED)
+
+        # ...and every unsafe one stays refused.
+        for url in self.UNSAFE:
+            with pytest.raises(UnsafeTestDatabase):
+                assert_local_test_endpoint(url)
+
+    def test_the_two_validators_disagree_only_where_intended(
+        self, monkeypatch
+    ):
+        """Documents the asymmetry that the fix depends on.
+
+        In acceptance mode the CONNECTION validator lets a remote URL
+        through — that is its job. The DESTRUCTIVE validator does not.
+        """
+        remote = ("postgresql+asyncpg://postgres.abcdefghijklmnopqrst:pw"
+                  "@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres")
+
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+        assert_safe_for_tests(remote)               # permitted: read-only path
+        with pytest.raises(UnsafeTestDatabase):     # never droppable
+            assert_local_test_endpoint(remote)
+
+    def test_the_destructive_validator_reads_no_environment(self):
+        """Structural: its code consults nothing ambient.
+
+        A behavioural test can only sample the environments it thinks of.
+        This asserts the property those samples are evidence for — that
+        the function's decision depends solely on its argument.
+        """
+        import inspect
+
+        import tests.database as database_module
+
+        source = inspect.getsource(database_module.assert_local_test_endpoint)
+        body = "\n".join(
+            line for line in source.splitlines()
+            if not line.strip().startswith("#")
+        )
+        # Strip the docstring, which explains the rule by naming it.
+        if '"""' in body:
+            first = body.index('"""')
+            second = body.index('"""', first + 3)
+            body = body[:first] + body[second + 3:]
+
+        for forbidden in ("acceptance_mode", "os.getenv", "os.environ",
+                          "remote_mutation_allowed"):
+            assert forbidden not in body, (
+                f"the destructive validator consults {forbidden!r}; its "
+                f"decision must depend only on the URL it is handed"
+            )
+
+    def test_bootstrap_calls_the_local_only_validator(self, monkeypatch):
+        """The gate every destructive statement passes through.
+
+        Proven by behaviour: in acceptance mode `_admin_url` must still
+        refuse a remote URL. Were it calling assert_safe_for_tests, the
+        early return would let this through.
+        """
+        monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", "1")
+        module = self._bootstrap()
+        with pytest.raises((UnsafeTestDatabase, UnsafeDatabaseName)):
+            module._admin_url(
+                "postgresql+asyncpg://u:pw@prod.example.com:5432/wallet_autopilot_test"
+            )
+
+    @pytest.mark.parametrize("value", [None, "1"])
+    def test_the_approved_endpoint_is_accepted_in_every_mode(
+        self, monkeypatch, value
+    ):
+        """The fix must not have broken the legitimate path."""
+        if value is None:
+            monkeypatch.delenv("WALLET_AUTOPILOT_ACCEPTANCE", raising=False)
+        else:
+            monkeypatch.setenv("WALLET_AUTOPILOT_ACCEPTANCE", value)
+
+        module = self._bootstrap()
+        admin, target = module._admin_url(self.APPROVED)
+        assert target == "wallet_autopilot_test"
+        assert admin.endswith("/postgres")

@@ -297,17 +297,26 @@ def resolve_test_database_url() -> str:
     return url
 
 
-def assert_safe_for_tests(url: str) -> None:
-    """Refuse to run the suite against anything but a known local host.
+def assert_local_test_endpoint(url: str) -> None:
+    """The endpoint must be the local, disposable test database. Always.
 
-    Loud by design. The namespace fixtures issue real DELETEs, so pointing
-    them at a managed database risks destroying real data.
+    This is the validator for DESTRUCTIVE operations — DROP DATABASE,
+    CREATE DATABASE, pg_terminate_backend — and it deliberately does NOT
+    consult `acceptance_mode()`.
+
+    That distinction is the whole point. `assert_safe_for_tests` answers
+    "which database may the suite read and write through the ORM", and
+    that question legitimately has a different answer in acceptance mode,
+    where a read-only subset runs against Supabase. Whether a database may
+    be DROPPED is a different question, and its answer never changes: only
+    the disposable local instance, ever.
+
+    Deriving the destructive answer from the connection answer meant an
+    ambient environment variable could authorise dropping a remote
+    database. The two are now separate functions, and the destructive one
+    takes no environment input at all — its decision depends solely on the
+    URL it is handed, so no caller and no environment can widen it.
     """
-    if acceptance_mode():
-        # Deliberate remote run; the caller has already been told what it
-        # is pointed at by scripts/test-supabase.sh.
-        return
-
     if not url.startswith(REQUIRED_DRIVER + "://"):
         raise UnsafeTestDatabase(
             f"The test database URL must use {REQUIRED_DRIVER}: {redact(url)}\n"
@@ -325,7 +334,8 @@ def assert_safe_for_tests(url: str) -> None:
         f"{h}:{p}/{d}" for h, p, d in sorted(APPROVED_LOCAL_ENDPOINTS)
     )
     raise UnsafeTestDatabase(
-        f"Refusing to run the test suite against {host}:{port}/{database}\n\n"
+        f"Refusing to use {host}:{port}/{database} as the local test "
+        f"database.\n\n"
         "The suite issues real DELETE statements through its namespace "
         "teardown, and the bootstrap runs DROP DATABASE. A loopback address "
         "is not sufficient proof of a safe target: the DEVELOPMENT database "
@@ -336,6 +346,31 @@ def assert_safe_for_tests(url: str) -> None:
         "  docker compose -f docker-compose.test.yml up -d\n\n"
         "Remote acceptance testing has its own path: scripts/test-supabase.sh"
     )
+
+
+def assert_safe_for_tests(url: str) -> None:
+    """Which database the SUITE may connect through.
+
+    Mode-dependent by design: in acceptance mode a read-only subset runs
+    against Supabase, and `resolve_test_database_url` has already proven
+    that target is the configured project.
+
+    NOT the validator for destructive operations — see
+    `assert_local_test_endpoint`, which never consults the environment.
+    """
+    if acceptance_mode():
+        # Deliberate remote run. The target's identity is verified in
+        # resolve_test_database_url() before any connection is opened.
+        return
+
+    if not url.startswith(REQUIRED_DRIVER + "://"):
+        raise UnsafeTestDatabase(
+            f"The test database URL must use {REQUIRED_DRIVER}: {redact(url)}\n"
+            "PostgreSQL semantics are load-bearing in this project; SQLite "
+            "is not a substitute."
+        )
+
+    assert_local_test_endpoint(url)
 
 
 def is_remote_url(url: str) -> bool:
