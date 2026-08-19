@@ -30,88 +30,60 @@ READY_TIMEOUT=60
 
 # ── Whole-lifecycle lock ────────────────────────────────────────────
 #
-# Test NAMESPACES isolate tests from each other. They do not isolate
-# RUNNERS: every run targets 127.0.0.1:5433/wallet_autopilot_test and
-# drops it, so a second `./scripts/test-local.sh` terminates the first
-# one's connections mid-suite. Verified: runner B's reset killed runner
-# A's live session, surfacing as a DBAPIError that looks exactly like a
-# product bug. The container_name is fixed too, so independent Compose
-# instances are not an option either.
+# Namespaces isolate tests from each other; they do not isolate RUNNERS.
+# Every run targets 127.0.0.1:5433/wallet_autopilot_test and drops it, so
+# a second invocation terminates the first one's connections mid-suite —
+# reproduced as a DBAPIError indistinguishable from a product bug. The
+# lock therefore spans the COMPLETE lifecycle: Docker check, readiness,
+# reset, migrations, pytest.
 #
-# The lock therefore spans the COMPLETE lifecycle — Docker check,
-# readiness, reset, migrations, pytest — not just the reset.
-#
-# `mkdir` is used because it is atomic on every POSIX filesystem and
-# needs no GNU flock, which macOS does not ship. The PID inside lets a
-# crashed run be distinguished from a live one, so a crash cannot leave
-# a permanently unusable lock.
-LOCK_DIR="${WALLET_AUTOPILOT_TEST_LOCK:-${TMPDIR:-/tmp}/wallet-autopilot-test.lock}"
+# The mechanics live in scripts/testlock.py. An earlier shell version did
+# `mkdir` then wrote the PID separately, leaving a window in which a
+# crash produced a lock with no recorded owner — indistinguishable from a
+# live one, and only clearable by waiting out the timeout. The helper
+# creates the lock and its owner as a single O_CREAT|O_EXCL write, so a
+# lock that exists always names its holder. Its path is fixed and
+# structurally validated rather than taken from the environment.
 LOCK_TIMEOUT="${LOCK_TIMEOUT:-120}"
 LOCK_HELD=0
 
 release_lock() {
-  # Only the holder removes it; a run that never acquired must not
-  # delete a peer's lock.
   if [ "$LOCK_HELD" = "1" ]; then
-    rm -rf "$LOCK_DIR"
+    # Ownership is re-checked inside the helper: a run that does not hold
+    # the lock can never remove a peer's.
+    "$LOCK_PYTHON" "$ROOT/scripts/testlock.py" release --pid "$$" >/dev/null 2>&1 || true
     LOCK_HELD=0
   fi
 }
 
 on_signal() {
   release_lock
-  # Exit with the conventional signal status so callers can tell an
-  # interrupted run from a failed one.
   exit 130
 }
 
-# EXIT covers normal and error paths; INT/TERM cover interruption. All
-# three release, so no path leaves the lock behind.
 trap release_lock EXIT
 trap on_signal INT TERM
 
-acquire_lock() {
-  local waited=0
-  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-    local owner
-    owner="$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")"
-
-    # A lock whose owner is gone is stale: reclaim it rather than
-    # blocking forever after a crash or a kill -9.
-    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
-      echo "     reclaiming stale lock from dead pid $owner"
-      rm -rf "$LOCK_DIR"
-      continue
-    fi
-
-    if [ "$waited" -ge "$LOCK_TIMEOUT" ]; then
-      echo "Another test run (pid ${owner:-unknown}) has held the test" >&2
-      echo "database for ${LOCK_TIMEOUT}s. Runs cannot proceed in parallel:" >&2
-      echo "both target 127.0.0.1:5433/wallet_autopilot_test and drop it." >&2
-      echo "Wait for it, or raise LOCK_TIMEOUT." >&2
-      exit 75          # EX_TEMPFAIL: try again later
-    fi
-
-    if [ "$waited" = "0" ]; then
-      echo "     waiting for test run ${owner:-unknown} to finish..."
-    fi
-    sleep 1
-    waited=$((waited + 1))
-  done
-
-  LOCK_HELD=1
-  echo "$$" > "$LOCK_DIR/pid"
-}
-
 PYTHON="$BACKEND/venv/bin/python"
 [ -x "$PYTHON" ] || PYTHON="python3"
+# The lock helper uses only the standard library, so the system
+# interpreter is enough and the lock works even if the venv is missing.
+LOCK_PYTHON="$PYTHON"
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 
 # 0 — Serialise the whole run before touching anything shared.
 say "0/6  Lock"
-acquire_lock
-echo "     acquired ($LOCK_DIR, pid $$)"
+set +e
+LOCK_FILE="$("$LOCK_PYTHON" "$ROOT/scripts/testlock.py" acquire \
+              --timeout "$LOCK_TIMEOUT" --pid "$$")"
+LOCK_STATUS=$?
+set -e
+if [ "$LOCK_STATUS" -ne 0 ]; then
+  exit "$LOCK_STATUS"
+fi
+LOCK_HELD=1
+echo "     acquired ($LOCK_FILE, pid $$)"
 
 # 1 — Docker must actually be usable, not merely installed.
 say "1/6  Docker"

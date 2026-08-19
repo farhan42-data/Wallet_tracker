@@ -125,6 +125,12 @@ async def _reset(url: str) -> None:
 
 
 async def _create_schema(url: str) -> None:
+    # create_all is DDL, so this is a mutating helper and validates its
+    # own target. Every function here that can change a database is its
+    # own choke point: relying on main() having checked first makes the
+    # safety a property of call order, which a future caller can break
+    # without noticing.
+    assert_local_test_endpoint(url)
     engine = create_async_engine(url)
     try:
         async with engine.begin() as conn:
@@ -134,6 +140,9 @@ async def _create_schema(url: str) -> None:
 
 
 async def _verify(url: str) -> list:
+    # Read-only: SELECTs against information_schema and pg_indexes. No
+    # validation needed to be safe, and none is added — redundant checks
+    # everywhere obscure where the real boundaries are.
     problems = []
     engine = create_async_engine(url)
     try:

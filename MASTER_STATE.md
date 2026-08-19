@@ -4,7 +4,7 @@
 repository is a historical specification. Where they disagree with this
 file, this file is correct.
 
-Last updated: 2026-08-19 — Phase G2-B I/L verified; test infrastructure hardened (archive, runner lock, redaction)
+Last updated: 2026-08-19 — Phase G2-B I/L verified; bounded adversarial closure of test/security infrastructure
 
 ---
 
@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **945 collected, 945 passed, 0 skipped, 0 failed, 0 errors, exit 0, 42.87s** (2026-08-19 12:16:02–12:16:49 PKT) — repeated from a second reset database: 945 passed, 41.99s, exit 0, zero residue both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1150 collected, 1150 passed, 0 skipped, 0 failed, 0 errors, exit 0, 58.85s** (2026-08-19 12:44:08–12:45:09 PKT) — repeated from a second reset database: 1150 passed, 58.80s, exit 0, zero residue verified by query both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,15 +108,15 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 945/945, 0 failed, 0 errors, exit 0, **42.87s**; repeated **41.99s**, zero residue both times; clean under `-W error::DeprecationWarning` |
+| Current-tree local full regression | **PASS** — 1150/1150, 0 failed, 0 errors, 0 skipped, exit 0, **58.85s**; repeated **58.80s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
 | Latest commit | `0d72103` + this phase — see GIT |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 174.2ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes` |
-| Runner concurrency | whole-lifecycle lock (atomic `mkdir` + PID; GNU flock is absent on macOS) |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 172.6ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
+| Runner concurrency | whole-lifecycle lock — `scripts/testlock.py`, one `O_CREAT\|O_EXCL` write carrying the owner PID |
 
 Three database roles are now distinct: local development (`:5432`), local
 test (`:5433`, disposable, tmpfs), and Supabase (acceptance / migration /
@@ -191,14 +191,16 @@ with both switches on, and that `_reset()` never opens a connection for
 any of them.
 
 **The local boundary is the COMPLETE endpoint** — host, port and database
-together — and destruction is narrower than connection:
+together — and both connection and destruction now require the same
+single literal address:
 
 | Endpoint | May connect | May be DROPPED |
 |---|---|---|
-| `127.0.0.1:5433/wallet_autopilot_test` | yes | **yes — the only one** |
-| `localhost:5433/wallet_autopilot_test` | yes | no |
+| `127.0.0.1:5433/wallet_autopilot_test` | **yes — the only one** | **yes — the only one** |
+| `localhost:5433/wallet_autopilot_test` | no | no |
 | `[::1]:5433/wallet_autopilot_test` | no | no |
 | `test-db:5432/wallet_autopilot_test` | no | no |
+| `127.0.0.2` / `127.0.0.5` / private LAN / public IP | no | no |
 
 Two entries were removed after checking what actually exists rather than
 what the comments claimed. `test-db` is the Compose service name; it does
@@ -305,6 +307,45 @@ a future schema change surfaces deliberately.
    leaked via its query string. Rebuilt from parsed components; secret
    query keys are masked case-insensitively, unparseable URLs reveal only
    the scheme, and the endpoint remains identifiable for diagnostics.
+
+**Bounded adversarial review (2026-08-19).** Each finding was reproduced
+before being changed; two were found only while writing the tests.
+
+| ID | Finding | Severity | Status |
+|---|---|---|---|
+| P1-A | `localhost:5433` was a trusted CONNECT target for a suite that INSERTs/UPDATEs/DELETEs; a resolver could point it elsewhere | P1 | **fixed** — connection set narrowed to the single literal endpoint |
+| P1-B | `mkdir` + separate PID write left an ownerless-lock window a crash could produce; only clearable by timeout | P1 | **fixed** — `scripts/testlock.py`, lock and owner in one `O_CREAT\|O_EXCL` write |
+| P1-C | lock path came from an environment variable that also fed the deletion | P1 | **fixed** — fixed path derived from the repo; the test-only override is structurally validated |
+| P1-D | SIGINT/SIGTERM/SIGKILL had been executed ad hoc but never permanently tested — the previous report overstated this | P1 | **fixed** — real subprocess signal tests, marked `slow` |
+| P1-E | archive env policy enumerated six suffixes and missed `.env.production.local`, `.env.test.local`, `.envrc` | P1 | **fixed** — exclude every `.env*` except `.env.example` |
+| P1-F | archive guard was filename-only; a secret in `config.json` would ship | P1 | **fixed** — `scripts/scan_archive_secrets.py`, reports path + rule, never contents |
+| P1-G | reported executable-bit drift | **not reproduced** | HEAD and disk both `100755`; `git diff --summary` empty. A ZIP round-trip artefact, not repository state. `git archive` verified to preserve `0755` through extraction |
+| P1-H | `_create_schema` ran `create_all` (DDL) with no validation | P1 | **fixed** — validates its own target; a test asserts the mutating set is exactly `_reset` and `_create_schema` |
+| P1-I | remote read-only claimed only by docstring | P1 | **verified** — statements parsed from the AST; all begin `SELECT`, no mutating verb starts any fragment, no ORM writes, no namespace import |
+| P1-J | `redact()` masked a blocklist of secret-sounding keys; `password2` leaked | P1 | **fixed** — inverted to an allowlist of known-safe query keys |
+| P1-K/L/M | identity, destructive endpoint and identifier validation | P1 | **re-attacked**, no new defect; ~120 adversarial cases added |
+
+Two defects surfaced only while writing the requested tests: `password2`
+leaking through redaction, and the archive tests silently broken by a
+variable rename (they had passed before it and were not re-run).
+
+---
+
+## ACCEPTED RISKS (P2 — documented, not blocking Gate H)
+
+Recorded deliberately so the loop stops here. None is a credible path to
+data loss, credential exposure, remote-boundary bypass or fabricated
+evidence under the current threat assumptions.
+
+| Item | Why it is P2 |
+|---|---|
+| The runner lock is host-local | It serialises runners on one machine, not across machines sharing a database. Correct for the current single-developer setup; CI against a shared endpoint would need more |
+| A local administrator can defeat the endpoint allowlist | Anyone able to edit `tests/database.py`, run `iptables`, or bind 5433 locally already has the machine. The boundary exists to stop mistakes, not a hostile root |
+| Content secret scan is heuristic | It catches PEM blocks, JWT shapes, assigned credentials and real-looking DSNs. A novel encoding could evade it. It is a second layer behind gitignore and path rules, not the primary control |
+| Pooler identity is routing identity | Proves a connection reaches the named project on a Supabase-controlled host; not credential validity or account ownership. No stronger binding exists in the current configuration |
+| `ALLOW_REMOTE_MUTATION` still exists | Two deliberate switches plus a per-file allowlist that is currently empty. Adding a file to it is the single reviewable act that opens a write path |
+| No containerized pytest mode | `test-db` was removed because it never resolved on the host. Running pytest inside the network would need its own explicit container boundary |
+| Working-directory ZIPs contain `.env` | Only `scripts/make-archive.sh` produces a distributable archive; a hand-made ZIP of the working tree is not safe to share |
 
 ---
 

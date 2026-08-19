@@ -105,14 +105,19 @@ APPROVED_DESTRUCTIVE_ENDPOINTS = frozenset({
 
 #: Endpoints the suite may CONNECT to for ordinary local testing.
 #:
-#: A superset of the destructive set. `localhost:5433` is verified
-#: reachable and is kept for developer convenience: it can receive the
-#: suite's DELETEs, which are scoped to a namespace's own rows, but it
-#: can NOT receive a DROP DATABASE. Connecting through a redefined name
-#: costs a confusing test failure; dropping through one costs a database.
-APPROVED_LOCAL_ENDPOINTS = APPROVED_DESTRUCTIVE_ENDPOINTS | frozenset({
-    ("localhost", 5433, "wallet_autopilot_test"),
-})
+#: Identical to the destructive set. `localhost:5433` was briefly allowed
+#: here on the reasoning that a connection is less dangerous than a DROP,
+#: and that reasoning was wrong: the ordinary suite INSERTs, UPDATEs and
+#: DELETEs throughout its integration tests. `localhost` is a name, not
+#: an identity — /etc/hosts, a resolver or a search domain can point it
+#: at a machine that is not this one — so a PostgreSQL instance
+#: elsewhere listening on 5433 could have received real test writes with
+#: no opt-in at all. That defeats the fail-closed objective just as
+#: surely as a misdirected DROP would.
+#:
+#: A write-capable suite gets the same literal-address requirement as the
+#: destructive path.
+APPROVED_LOCAL_ENDPOINTS = APPROVED_DESTRUCTIVE_ENDPOINTS
 
 #: Hostnames appearing in an approved endpoint. Derived, never widened
 #: independently of the endpoint list.
@@ -204,12 +209,19 @@ def assert_collection_permitted(paths) -> None:
     )
 
 
-#: Query parameters that carry credentials. PostgreSQL and its drivers
-#: accept several, and a connection string is a place people put secrets.
-_SECRET_QUERY_KEYS = frozenset({
-    "password", "passwd", "pwd", "sslpassword", "token", "access_token",
-    "api_key", "apikey", "key", "secret", "client_secret", "auth",
-    "authorization", "sslkey", "sslcert",
+#: Query parameters known to be non-sensitive. Everything else is
+#: masked.
+#:
+#: This is an allowlist rather than a list of secret-sounding names,
+#: because a blocklist only covers the names someone thought of —
+#: `password2` slipped straight through one. Over-masking an unfamiliar
+#: parameter costs nothing in a diagnostic; under-masking one costs a
+#: credential.
+_SAFE_QUERY_KEYS = frozenset({
+    "sslmode", "sslrootcert", "connect_timeout", "application_name",
+    "target_session_attrs", "options", "client_encoding", "search_path",
+    "statement_timeout", "keepalives", "keepalives_idle", "gssencmode",
+    "channel_binding", "replication", "fallback_application_name",
 })
 
 
@@ -227,9 +239,9 @@ def redact(url: str) -> str:
 
     Rebuilt from parsed components rather than patched with string
     surgery: scheme, user, host, port and path identify an endpoint,
-    which is all a diagnostic needs. Secret-bearing query parameters are
-    replaced with a marker, and a parameter that cannot be parsed is
-    dropped rather than guessed at.
+    which is all a diagnostic needs. Query parameters are masked unless
+    the key is on a short known-safe list — fail closed, because a
+    blocklist of secret-sounding names missed `password2`.
     """
     if not isinstance(url, str) or "://" not in url:
         return url if isinstance(url, str) else repr(url)
@@ -262,10 +274,10 @@ def redact(url: str) -> str:
 
         kept = []
         for key, value in parse_qsl(parts.query, keep_blank_values=True):
-            if key.lower() in _SECRET_QUERY_KEYS:
-                kept.append((key, "****"))
-            else:
+            if key.lower() in _SAFE_QUERY_KEYS:
                 kept.append((key, value))
+            else:
+                kept.append((key, "****"))
         if kept:
             safe = f"{safe}?{urlencode(kept)}"
 

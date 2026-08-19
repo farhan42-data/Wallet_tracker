@@ -42,13 +42,19 @@ def _verifier_snippet() -> str:
     with open(os.path.abspath(SCRIPT)) as handle:
         source = handle.read()
 
-    # Everything from the FORBIDDEN definition onward, minus the
+    # Everything from the pattern definitions onward, minus the
     # git-archive line that would replace our planted archive.
-    start = source.index("FORBIDDEN=")
+    start = source.index("ENV_ALLOWED=")
     body = source[start:]
     body = body.replace('git archive --format=zip --output="$OUT" HEAD\n', "")
     body = body.replace('cd "$ROOT"\n', "")
-    return "set -euo pipefail\nOUT=\"$1\"\n" + body
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(SCRIPT), ".."))
+    return (
+        "set -euo pipefail\n"
+        f'ROOT="{repo_root}"\n'
+        'OUT="$1"\n'
+        + body
+    )
 
 
 def _run_verifier(archive_path):
@@ -226,3 +232,153 @@ class TestTheShippedScript:
         assert ".env" not in names
         assert "backend/.env" not in names
         assert ".env.example" in names
+
+
+class TestEnvironmentFilePolicy:
+    """Every .env* is excluded except the one approved template.
+
+    Enumerating suffixes did not work: an earlier list of six missed
+    .env.production.local, .env.test.local and .envrc. An allowlist of
+    one known-safe template is the only form of this rule a new naming
+    convention cannot outgrow.
+    """
+
+    @pytest.mark.parametrize("name", [
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.production.local",
+        ".env.development",
+        ".env.development.local",
+        ".env.test",
+        ".env.test.local",
+        ".env.staging",
+        ".env.staging.local",
+        ".envrc",
+        "backend/.env",
+        "backend/.env.local",
+        "frontend/.env.production.local",
+    ])
+    def test_every_environment_file_is_refused(self, workdir, name):
+        archive = _make_archive(str(workdir / "env.zip"), [name])
+        result = _run_verifier(archive)
+        assert result.returncode != 0, (
+            f"{name} was allowed into the archive:\n{result.stdout}"
+        )
+        assert "REFUSING" in result.stderr
+
+    @pytest.mark.parametrize("name", [".env.example", "backend/.env.example"])
+    def test_the_template_still_ships(self, workdir, name):
+        archive = _make_archive(str(workdir / "tpl.zip"), [name])
+        result = _run_verifier(archive)
+        assert result.returncode == 0, result.stderr
+
+
+class TestContentLevelSecretScan:
+    """A secret under an innocent filename must still be caught.
+
+    Path rules cannot see inside config.json. The scanner reports the
+    member and the rule that fired, never the matched text — a scanner
+    that echoes findings into CI output is itself a leak.
+    """
+
+    SCANNER = os.path.join(REPO, "..", "scripts", "scan_archive_secrets.py")
+
+    def _scan(self, archive):
+        import sys
+
+        return subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), archive],
+            capture_output=True, text=True, timeout=120,
+        )
+
+    def _archive_with(self, path, filename, content):
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(filename, content)
+        return path
+
+    @pytest.mark.parametrize("filename", [
+        "config.json", "settings.json", "credentials.json", "data.txt",
+        "backend/app/core/notes.md",
+    ])
+    def test_a_pem_key_under_an_innocent_name_is_caught(self, workdir, filename):
+        # Assembled at runtime so the literal marker never appears in
+        # this file's own source. Otherwise the scanner would flag this
+        # test as a finding and every generated archive would be refused
+        # — the fixture would break the thing it exists to verify.
+        marker = "-----BEGIN " + "RSA PRIVATE KEY" + "-----"
+        body = f"{marker}\nMIIEowIBAAKCAQEA0000000000000000000000000000000\n"
+        archive = self._archive_with(str(workdir / "p.zip"), filename, body)
+        result = self._scan(archive)
+        assert result.returncode != 0, "a PEM private key was not detected"
+        assert filename in result.stderr
+        assert "pem-private-key" in result.stderr
+
+    def test_a_jwt_shaped_token_is_caught(self, workdir):
+        # Built from fragments for the same reason as the PEM fixture
+        # above: a JWT-shaped literal in this file would make the
+        # repository's own archive unscannable.
+        token = ".".join([
+            "ey" + "JhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "ey" + "JzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ])
+        archive = self._archive_with(
+            str(workdir / "j.zip"), "settings.json", '{"key": "%s"}' % token
+        )
+        result = self._scan(archive)
+        assert result.returncode != 0
+        assert "jwt-like-token" in result.stderr
+
+    def test_a_real_looking_postgres_password_is_caught(self, workdir):
+        # Assembled at runtime, like the fixtures above, so this file's
+        # own source stays clean for the scanner.
+        password = "aB3xQ9zK2m" + "N7pR4t"
+        body = f"DATABASE_URL=postgresql://user:{password}@db.example.com/app"
+        archive = self._archive_with(str(workdir / "d.zip"), "config.json", body)
+        result = self._scan(archive)
+        assert result.returncode != 0
+        assert "postgres-url-with-password" in result.stderr
+
+    def test_the_scanner_never_prints_the_secret(self, workdir):
+        secret = "aB3xQ9zK2mN7pR4t" + "W8yE1uI5oP0sD6fG"
+        archive = self._archive_with(
+            str(workdir / "s.zip"), "config.json", f"api_key = '{secret}'"
+        )
+        result = self._scan(archive)
+        assert result.returncode != 0
+        assert secret not in (result.stdout + result.stderr), (
+            "the scanner printed the secret it found"
+        )
+
+    @pytest.mark.parametrize("body", [
+        'DATABASE_URL=postgresql://postgres:postgres@localhost:5432/wallet_autopilot',
+        'HELIUS_API_KEY=your-helius-api-key',
+        'password = "changeme"',
+        'api_key = "{placeholder}"',
+        'token = "<YOUR_TOKEN_HERE>"',
+        'SECRET_KEY=example',
+        'url = f"postgresql://user:{self.SENTINEL}@host/db"',
+    ])
+    def test_placeholders_do_not_trip_it(self, workdir, body):
+        """A noisy scanner gets disabled, and a disabled one protects nothing."""
+        archive = self._archive_with(str(workdir / "ok.zip"), "config.json", body)
+        result = self._scan(archive)
+        assert result.returncode == 0, (
+            f"false positive on a placeholder:\n{result.stderr}"
+        )
+
+    def test_the_repository_archive_is_clean(self, workdir):
+        """End to end: the real archive passes the content scan."""
+        out = str(workdir / "real.zip")
+        result = subprocess.run(
+            ["bash", os.path.abspath(SCRIPT), out],
+            capture_output=True, text=True, timeout=300,
+            cwd=os.path.dirname(os.path.abspath(SCRIPT)),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_an_unscannable_archive_fails_closed(self, workdir):
+        broken = workdir / "broken.zip"
+        broken.write_bytes(b"not a zip")
+        assert self._scan(str(broken)).returncode != 0

@@ -44,11 +44,17 @@ D = "postgresql+asyncpg"
 
 
 class TestLocalUrlsAreAccepted:
-    @pytest.mark.parametrize("host,port", [("127.0.0.1", 5433), ("localhost", 5433)])
-    def test_approved_connection_endpoints_pass(self, host, port):
+    def test_the_approved_connection_endpoint_passes(self):
         assert_safe_for_tests(
-            f"{D}://postgres:postgres@{host}:{port}/wallet_autopilot_test"
+            f"{D}://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test"
         )
+
+    def test_localhost_is_no_longer_a_connection_endpoint(self):
+        """P1-A: the suite WRITES, so a name is not good enough here either."""
+        with pytest.raises(UnsafeTestDatabase):
+            assert_safe_for_tests(
+                f"{D}://postgres:postgres@localhost:5433/wallet_autopilot_test"
+            )
 
     def test_ipv6_loopback_is_not_approved(self):
         """The container publishes 127.0.0.1:5433 (IPv4). ::1 is refused."""
@@ -175,7 +181,7 @@ class TestRedaction:
 
 class TestResolution:
     def test_env_var_overrides_the_default(self, monkeypatch):
-        approved = f"{D}://postgres:postgres@localhost:5433/wallet_autopilot_test"
+        approved = f"{D}://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test"
         monkeypatch.setenv(ENV_VAR, approved)
         assert resolve_test_database_url() == approved
 
@@ -926,12 +932,10 @@ class TestApprovedLocalEndpoints:
         with pytest.raises(UnsafeTestDatabase):
             assert_safe_for_tests(f"{D}://postgres:postgres@{endpoint}")
 
-    @pytest.mark.parametrize("endpoint", [
-        "127.0.0.1:5433/wallet_autopilot_test",
-        "localhost:5433/wallet_autopilot_test",
-    ])
-    def test_approved_connection_endpoints_pass(self, endpoint):
-        assert_safe_for_tests(f"{D}://postgres:postgres@{endpoint}")
+    def test_the_single_approved_endpoint_passes(self):
+        assert_safe_for_tests(
+            f"{D}://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test"
+        )
 
     def test_a_missing_port_is_refused_not_defaulted(self):
         """Defaulting would land on 5432 — the development database."""
@@ -1299,16 +1303,19 @@ class TestDestructiveAllowlistIsLiteralLoopbackOnly:
             )
         assert "test-db" in str(caught.value)
 
-    def test_localhost_is_refused_for_destruction_but_allowed_to_connect(self):
-        """The deliberate asymmetry, stated as a test.
+    def test_localhost_is_refused_for_both_connection_and_destruction(self):
+        """The asymmetry was removed (P1-A).
 
-        `localhost` is verified reachable, so the suite may connect
-        through it; a redefined name costs a confusing failure. It may not
-        be dropped through, where the same redefinition costs a database.
+        `localhost` was briefly allowed to CONNECT on the reasoning that
+        a connection is milder than a DROP. The ordinary suite INSERTs,
+        UPDATEs and DELETEs, so a resolver-redirected name could receive
+        real writes with no opt-in. Both paths now require the literal
+        address.
         """
         url = "postgresql+asyncpg://postgres:postgres@localhost:5433/wallet_autopilot_test"
-        assert_local_connection_endpoint(url)          # permitted
-        with pytest.raises(UnsafeTestDatabase):        # never droppable
+        with pytest.raises(UnsafeTestDatabase):
+            assert_local_connection_endpoint(url)
+        with pytest.raises(UnsafeTestDatabase):
             assert_local_test_endpoint(url)
 
     def test_the_literal_endpoint_remains_accepted(self):
@@ -1453,126 +1460,46 @@ class TestRedactionNeverLeaks:
         assert self.SENTINEL not in str(caught.value)
 
 
-class TestRunnerLockLifecycle:
-    """Runners are not isolated from each other, only tests are.
+class TestRunnerLockMovedToTheHelper:
+    """The shell `mkdir` lock is gone; see scripts/testlock.py.
 
-    Every run targets 127.0.0.1:5433/wallet_autopilot_test and drops it,
-    so two concurrent `./scripts/test-local.sh` invocations collide.
-    Verified before the lock existed: one runner's reset terminated
-    another's live connection mid-suite, surfacing as a DBAPIError
-    indistinguishable from a product bug.
+    It had a window between creating the lock and writing the owner PID:
+    a crash in between left a lock nobody could judge as live or dead,
+    clearable only by waiting out the timeout. The replacement writes the
+    lock and its owner in one O_CREAT|O_EXCL step.
 
-    The lock is an atomic `mkdir` plus a PID file — GNU flock is not
-    available on macOS. These tests drive the real shell functions.
+    Lifecycle, signals and path validation are covered by
+    tests/unit/test_runner_lock_signals.py, which drives the real script.
     """
 
-    @staticmethod
-    def _script():
-        return os.path.join(
+    def test_the_runner_no_longer_uses_a_mkdir_lock(self):
+        path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(
                 os.path.abspath(__file__)))),
             "..", "scripts", "test-local.sh",
         )
-
-    @staticmethod
-    def _lock_functions(lock_dir, timeout="1"):
-        """Just the locking half of the runner, callable in isolation."""
-        with open(os.path.abspath(TestRunnerLockLifecycle._script())) as handle:
+        with open(os.path.abspath(path)) as handle:
             source = handle.read()
-        start = source.index("LOCK_DIR=")
-        end = source.index("# 0 — Serialise")
-        # The slice also carries the runner's helper definitions, which
-        # reference variables set earlier in the real script.
-        return (
-            "set -euo pipefail\n"
-            'ROOT=/tmp\nBACKEND=/tmp\nPYTHON=python3\n'
-            'COMPOSE_FILE=/tmp/none.yml\nCONTAINER=none\nREADY_TIMEOUT=1\n'
-            f'WALLET_AUTOPILOT_TEST_LOCK="{lock_dir}"\n'
-            f'LOCK_TIMEOUT="{timeout}"\n'
-            + source[start:end]
-        )
-
-    @staticmethod
-    def _run(script_body, tmp_path):
-        import subprocess
-
-        return subprocess.run(
-            ["bash", "-c", script_body],
-            capture_output=True, text=True, timeout=120, cwd=str(tmp_path),
-        )
-
-    def test_the_lock_is_acquired_and_released(self, tmp_path):
-        lock = str(tmp_path / "run.lock")
-        body = self._lock_functions(lock) + '\nacquire_lock\necho ACQUIRED\n'
-        result = self._run(body, tmp_path)
-        assert "ACQUIRED" in result.stdout, result.stderr
-        assert not os.path.exists(lock), "the EXIT trap did not release the lock"
-
-    def test_a_second_runner_is_refused_deterministically(self, tmp_path):
-        """Held by a LIVE process, so it must not be reclaimed as stale."""
-        lock = str(tmp_path / "run.lock")
-        os.makedirs(lock)
-        with open(os.path.join(lock, "pid"), "w") as handle:
-            handle.write(str(os.getpid()))       # this test process: alive
-
-        body = self._lock_functions(lock, timeout="1") + "\nacquire_lock\n"
-        result = self._run(body, tmp_path)
-        assert result.returncode == 75, (
-            f"expected EX_TEMPFAIL, got {result.returncode}: {result.stderr}"
-        )
-        assert "cannot proceed in parallel" in result.stderr
-        assert os.path.exists(lock), "a peer's live lock was deleted"
-
-    def test_a_stale_lock_is_reclaimed(self, tmp_path):
-        """A crash must not leave a permanently unusable lock."""
-        lock = str(tmp_path / "run.lock")
-        os.makedirs(lock)
-        with open(os.path.join(lock, "pid"), "w") as handle:
-            handle.write("999999")               # not a running process
-
-        body = self._lock_functions(lock) + '\nacquire_lock\necho ACQUIRED\n'
-        result = self._run(body, tmp_path)
-        assert "ACQUIRED" in result.stdout, result.stderr
-        assert "reclaiming stale lock" in result.stdout
-
-    def test_a_lock_with_no_pid_file_does_not_deadlock_forever(self, tmp_path):
-        """Defensive: a half-created lock still times out rather than hangs."""
-        lock = str(tmp_path / "run.lock")
-        os.makedirs(lock)
-        body = self._lock_functions(lock, timeout="1") + "\nacquire_lock\n"
-        result = self._run(body, tmp_path)
-        assert result.returncode == 75
-
-    def test_failure_after_acquiring_still_releases(self, tmp_path):
-        lock = str(tmp_path / "run.lock")
-        body = (self._lock_functions(lock)
-                + '\nacquire_lock\nfalse\n')      # non-zero exit under set -e
-        result = self._run(body, tmp_path)
-        assert result.returncode != 0
-        assert not os.path.exists(lock), "a failing run left the lock behind"
-
-    def test_a_non_holder_never_deletes_a_peers_lock(self, tmp_path):
-        """LOCK_HELD guards the release, so a refused run cannot free it."""
-        lock = str(tmp_path / "run.lock")
-        os.makedirs(lock)
-        with open(os.path.join(lock, "pid"), "w") as handle:
-            handle.write(str(os.getpid()))
-
-        body = self._lock_functions(lock, timeout="1") + "\nacquire_lock\n"
-        self._run(body, tmp_path)
-        assert os.path.exists(lock)
+        for line in source.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            assert "mkdir \"$LOCK_DIR\"" not in stripped, (
+                "the racy mkdir lock is back"
+            )
 
     def test_the_runner_locks_the_whole_lifecycle(self):
-        """The lock must be taken before Docker, reset and pytest.
-
-        Locking only the reset would still let a peer drop the database
-        while this run's pytest was using it — the failure that was
-        actually reproduced.
-        """
-        with open(os.path.abspath(self._script())) as handle:
+        """Locking only the reset would still let a peer drop the
+        database while this run's pytest was using it."""
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))),
+            "..", "scripts", "test-local.sh",
+        )
+        with open(os.path.abspath(path)) as handle:
             source = handle.read()
 
-        acquire = source.index("\nacquire_lock\n")
+        acquire = source.index("testlock.py\" acquire")
         for later in ("docker compose -f", "bootstrap_test_db.py", "-m pytest"):
             assert source.index(later) > acquire, (
                 f"{later!r} happens before the lock is acquired"

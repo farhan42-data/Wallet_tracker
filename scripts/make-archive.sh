@@ -34,7 +34,18 @@ OUT="${1:-$ROOT/wallet-autopilot-$(date +%Y%m%d-%H%M%S).zip}"
 #: Never shippable. Environment files are matched by exact basename so
 #: that .env.example — which is a template with no real values — still
 #: ships, while .env and its per-environment variants never do.
-FORBIDDEN='(^|/)\.env$|(^|/)\.env\.(local|production|staging|development|test)$|(^|/)node_modules/|(^|/)venv/|(^|/)\.venv/|(^|/)__MACOSX/|(^|/)\.next/|\.pem$|\.key$|(^|/)id_rsa|(^|/)\.DS_Store$'
+# Environment-file policy: exclude EVERY .env* file except .env.example.
+#
+# Enumerating variants does not work — .env.production.local,
+# .env.test.local and .envrc all carry credentials and were all missed
+# by a list of six suffixes. An allowlist of one known-safe template is
+# the only version of this rule that a new naming convention cannot
+# outgrow.
+ENV_ALLOWED='(^|/)\.env\.example$'
+ENV_ANY='(^|/)\.envrc$|(^|/)\.env($|\.)'
+
+# Everything else that must never ship, matched on path.
+FORBIDDEN_PATHS='(^|/)node_modules/|(^|/)venv/|(^|/)\.venv/|(^|/)__MACOSX/|(^|/)\.next/|\.pem$|\.key$|(^|/)id_rsa|(^|/)\.DS_Store$|\.p12$|\.pfx$|(^|/)\.aws/|(^|/)\.ssh/'
 
 cd "$ROOT"
 
@@ -64,28 +75,54 @@ fi
 # grep against a file. Exit status 1 means "no matches", >1 means a real
 # error; both are handled explicitly rather than being swallowed by the
 # surrounding `set -e`.
-set +e
-OFFENDERS="$(grep -E "$FORBIDDEN" "$LISTING")"
-GREP_STATUS=$?
-set -e
+scan() {
+  # grep against a FILE, never through a pipe: status 1 means "no
+  # matches" and >1 means a real error, and both are handled rather than
+  # swallowed. Piping made the producer's SIGPIPE ambiguous, which is how
+  # this check previously failed open.
+  set +e
+  local hits
+  hits="$(grep -E "$1" "$LISTING")"
+  local status=$?
+  set -e
+  if [ "$status" -gt 1 ]; then
+    echo "REFUSING: the archive scan itself failed (grep exit $status)." >&2
+    rm -f "$OUT"
+    exit 1
+  fi
+  printf '%s' "$hits"
+}
 
-if [ "$GREP_STATUS" -gt 1 ]; then
-  echo "REFUSING: the archive scan itself failed (grep exit $GREP_STATUS)." >&2
+# 1 — environment files: everything except the one approved template.
+ENV_HITS="$(scan "$ENV_ANY" | grep -vE "$ENV_ALLOWED" || true)"
+
+# 2 — build artefacts and key material.
+PATH_HITS="$(scan "$FORBIDDEN_PATHS")"
+
+OFFENDERS="$(printf '%s\n%s' "$ENV_HITS" "$PATH_HITS" | grep -v '^$' || true)"
+
+if [ -n "$OFFENDERS" ]; then
+  # Every offending entry, not just the first. Paths only — file
+  # CONTENTS are never read here, so no secret can be printed.
+  echo "REFUSING: the archive contains files that must never ship:" >&2
+  printf '%s\n' "$OFFENDERS" | sed 's/^/  /' >&2
   rm -f "$OUT"
   exit 1
 fi
 
-if [ "$GREP_STATUS" -eq 0 ]; then
-  # Every offending entry, not just the first. Paths only — file
-  # CONTENTS are never read, so no secret can be printed.
-  echo "REFUSING: the archive contains files that must never ship:" >&2
-  printf '  %s\n' $OFFENDERS >&2
+# 3 — content scan. A secret under an innocent filename (config.json,
+#     settings.json) would pass every path rule above, so the archive's
+#     text is checked for high-risk material as well. Reports the file
+#     and the rule that fired, NEVER the matched text.
+if ! "${ARCHIVE_PYTHON:-python3}" "$ROOT/scripts/scan_archive_secrets.py" "$OUT"; then
+  echo "REFUSING: content scan found probable secrets (see above)." >&2
   rm -f "$OUT"
   exit 1
 fi
 
 echo "archive:  $OUT"
 echo "files:    $(wc -l < "$LISTING" | tr -d ' ')"
-echo "verified: no .env (or .local/.production/.staging variants), venv,"
-echo "          node_modules, __MACOSX, .next, .pem/.key — listing fully"
-echo "          consumed, unzip status checked"
+echo "verified: no .env* except .env.example; no venv, node_modules,"
+echo "          __MACOSX, .next, PEM/key material; content scanned for"
+echo "          embedded secrets. Listing fully consumed, unzip status"
+echo "          checked."
