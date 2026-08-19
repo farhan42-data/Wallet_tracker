@@ -166,6 +166,13 @@ async def _handle_wallet_event_inner(event: dict, trace_box: dict) -> dict:
     a second id.
     """
     from app.services.observability.trace import EventTrace, new_correlation_id
+    # Provenance is resolved by the ingestion boundary's own rule, not by
+    # reading a caller-supplied string: REAL_EXTERNAL requires a
+    # capability that only the listener holds, so a forged claim is
+    # downgraded to UNKNOWN rather than honoured (Gate H).
+    from app.services.blockchain.listener import (
+        resolve_event_source as _resolve_event_source,
+    )
 
     started = datetime.now(timezone.utc)
     signature = event.get("signature")
@@ -173,7 +180,7 @@ async def _handle_wallet_event_inner(event: dict, trace_box: dict) -> dict:
         correlation_id=event.get("correlation_id") or new_correlation_id(),
         source_signature=signature,
         wallet_address=event.get("wallet_address"),
-    ).begin(event_source=event.get("event_source", "UNKNOWN"))
+    ).begin(event_source=_resolve_event_source(event))
 
     result = LiveEventResult(
         signature=signature or "",

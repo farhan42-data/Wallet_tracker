@@ -45,7 +45,7 @@ isolation. It now runs locally.
 
     ./scripts/test-local.sh          # the ordinary regression
 
-- **1307 tests, ~96s**, twice consecutively from a reset database, zero
+- **1349 tests, ~110s**, twice consecutively from a reset database, zero
   residue verified by query, clean under `-W error::DeprecationWarning`.
 - Local test database: PostgreSQL 16.15 at
   `127.0.0.1:5433/wallet_autopilot_test`, disposable, tmpfs, dropped and
@@ -111,11 +111,17 @@ is why `.env` kept appearing in them.
 
 ## 4. What to do next
 
-**Gate H — a real Helius event.** The provenance wiring is in place: the
-listener stamps `event_source=REAL_EXTERNAL` at the ingestion boundary,
-and the label is never inferred from wallet type, address shape or
-signature. What is missing is an actual event. Until one arrives,
-`events_received` stays 0 and H stays UNPROVEN.
+**Gate H — a real Helius event.** The provenance boundary is structural,
+not documentary. `REAL_EXTERNAL` is granted only when the event carries a
+module-private capability object held by `BlockchainListener`; a
+caller-supplied string cannot forge it, and a claimed `REAL_EXTERNAL`
+without the capability is downgraded to `UNKNOWN`. `events_received`
+counts only notifications attributable to an active subscription, so an
+unknown subscription can neither raise the number nor produce a
+`REAL_EXTERNAL` event with no wallet.
+
+What is missing is an actual event. Until one arrives, `events_received`
+stays 0 and H stays UNPROVEN — the code being correct is not evidence.
 
 Do not start Gate H until the current infrastructure phase is signed off.
 

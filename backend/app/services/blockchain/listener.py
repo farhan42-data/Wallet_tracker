@@ -22,9 +22,53 @@ from websockets.exceptions import ConnectionClosed
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.services.observability.trace import EVENT_SOURCE_REAL_EXTERNAL
+from app.services.observability.trace import (
+    EVENT_SOURCE_FIXTURE,
+    EVENT_SOURCE_INJECTED,
+    EVENT_SOURCE_REAL_EXTERNAL,
+    EVENT_SOURCE_UNKNOWN,
+)
 
 logger = get_logger(__name__)
+
+# ── Real-external provenance ─────────────────────────────────────────
+#
+# `REAL_EXTERNAL` is the whole of Gate H's evidence, so the authority to
+# apply it must be structurally separate from the string itself.
+#
+# It used to be the string: the pipeline read `event["event_source"]`, so
+# anything able to build a dict could declare itself a genuine chain
+# event. The documentation claimed only the ingestion boundary could
+# apply the label while the implementation enforced nothing.
+#
+# The authority is now this object's IDENTITY. It is module-private and
+# is attached to the event here, at the only place an event genuinely
+# arrives from the chain; `resolve_event_source` grants REAL_EXTERNAL
+# only when the object it finds *is* this one. A declared string is
+# never sufficient, and a forged one is downgraded rather than honoured.
+_REAL_EXTERNAL_CAPABILITY = object()
+
+#: Key the capability travels under. Its value is an object, not a
+#: string, so it cannot survive JSON or be typed into a fixture.
+PROVENANCE_KEY = "_provenance"
+
+
+def resolve_event_source(event: dict) -> str:
+    """The trustworthy provenance label for an event.
+
+    REAL_EXTERNAL requires the capability. FIXTURE and INJECTED are
+    self-declared, which is fine — neither is evidence of anything, and
+    both must keep working for tests. Anything else, including a *claimed*
+    REAL_EXTERNAL without the capability, is UNKNOWN: an unproven claim is
+    downgraded, never honoured.
+    """
+    if event.get(PROVENANCE_KEY) is _REAL_EXTERNAL_CAPABILITY:
+        return EVENT_SOURCE_REAL_EXTERNAL
+
+    declared = event.get("event_source", EVENT_SOURCE_UNKNOWN)
+    if declared in (EVENT_SOURCE_FIXTURE, EVENT_SOURCE_INJECTED):
+        return declared
+    return EVENT_SOURCE_UNKNOWN
 
 # Maximum reconnect backoff
 MAX_BACKOFF_SECONDS = 60
@@ -68,6 +112,9 @@ class BlockchainListener:
         self._last_error: str | None = None
         self._connected_at: datetime | None = None
         self._events_received = 0
+        #: Diagnostics. Notifications we declined to treat as evidence.
+        self._unattributed_notifications = 0
+        self._duplicate_notifications = 0
 
     async def start(self):
         """Start the listener with auto-reconnect."""
@@ -161,6 +208,8 @@ class BlockchainListener:
                 self._connected_at.isoformat() if self._connected_at else None
             ),
             "events_received": self._events_received,
+            "unattributed_notifications": self._unattributed_notifications,
+            "duplicate_notifications": self._duplicate_notifications,
             "reconnect_count": self._reconnect_count,
             "last_error": self._last_error,
         }
@@ -261,12 +310,47 @@ class BlockchainListener:
         if not signature:
             return
 
-        # Deduplicate
+        # ── Acceptance, before any counter moves ────────────────────
+        #
+        # `events_received` is Gate H's headline number, so it must count
+        # notifications for wallets we actually subscribed to — not every
+        # frame that arrives on the socket. It used to increment before
+        # attribution, so an unmapped subscription could raise the count
+        # and produce a REAL_EXTERNAL event with wallet_address=None: an
+        # event we could not say whose it was, presented as proof the
+        # live path works.
+        subscription_id = params.get("subscription")
+        if subscription_id is None:
+            logger.debug("Notification without a subscription id ignored")
+            return
+
+        wallet_address = None
+        for addr, sub_id in self._subscriptions.items():
+            # -1 marks a subscribe that has been sent but not confirmed,
+            # so it is not yet an active subscription to attribute to.
+            if sub_id == subscription_id and sub_id != -1:
+                wallet_address = addr
+                break
+
+        if wallet_address is None:
+            self._unattributed_notifications += 1
+            logger.warning(
+                "Notification for an unknown subscription ignored",
+                subscription_id=subscription_id,
+                signature=signature[:16],
+            )
+            return
+
+        # ── Deduplicate ─────────────────────────────────────────────
+        #
+        # After attribution, so a replayed signature cannot inflate the
+        # count either. A duplicate is idempotent: seen once, counted
+        # once, dispatched once.
         if signature in self._seen_signatures:
+            self._duplicate_notifications += 1
             return
         self._seen_signatures.add(signature)
 
-        # Trim dedup set
         if len(self._seen_signatures) > self._max_seen:
             # Keep most recent half
             self._seen_signatures = set(list(self._seen_signatures)[self._max_seen // 2:])
@@ -274,23 +358,13 @@ class BlockchainListener:
         self._last_event_at = datetime.now(timezone.utc)
         self._events_received += 1
 
-        # Map the firing subscription back to the wallet it belongs to.
-        # Without this the downstream pipeline cannot tell whose trade this
-        # is, and every event would have to be re-attributed by brute force.
-        subscription_id = params.get("subscription")
-        wallet_address = None
-        for addr, sub_id in self._subscriptions.items():
-            if sub_id == subscription_id:
-                wallet_address = addr
-                break
-
-        # Build event
+        # Build the trusted external event.
         #
         # This is the real external ingestion boundary — the only place an
         # event genuinely arrives from the chain — so it is the only place
-        # entitled to stamp REAL_EXTERNAL. Without this the pipeline falls
-        # back to UNKNOWN and a genuine Helius event would be indexed as
-        # unlabelled, which is precisely the evidence Gate H needs.
+        # that attaches the provenance capability. The `event_source`
+        # string below is the public representation for logs and storage;
+        # the capability is what the pipeline actually trusts.
         event = {
             "type": "wallet_transaction",
             "signature": signature,
@@ -301,6 +375,7 @@ class BlockchainListener:
             "err": value.get("err"),
             "detected_at": self._last_event_at.isoformat(),
             "event_source": EVENT_SOURCE_REAL_EXTERNAL,
+            PROVENANCE_KEY: _REAL_EXTERNAL_CAPABILITY,
         }
 
         # Dispatch to handler

@@ -1186,3 +1186,92 @@ class TestStreamingHasNoSmallerDetectionDomain:
             capture_output=True, text=True, timeout=120,
         )
         assert result.returncode == 1, "the CLI did not report a known secret"
+
+
+class TestAssignmentGrammarIsBounded:
+    """The separator grammar must keep the two scanners equivalent.
+
+    `\\s*[:=]\\s*` permitted arbitrarily many newlines between a
+    credential name and its value. No configuration format does that, but
+    it broke the invariant: with 20000 blank lines between
+    `CLIENT_SECRET =` and its value, the whole-string scanner matched and
+    the streaming scanner did not, because no line-aligned window could
+    hold both ends. Reproduced for the credential-assignment AND
+    project-credential rules before the separator was bounded.
+
+    One newline is still allowed — a YAML key with its value indented on
+    the next line is real — and two lines sit inside OVERLAP_LINES, so
+    the guarantee holds by construction rather than by luck.
+    """
+
+    SCANNER = os.path.join(REPO, "..", "scripts", "scan_archive_secrets.py")
+    VALUE = "aB3xQ9zK2m" + "N7pR4tW8yE1uI5oP0sD6fG"
+
+    @staticmethod
+    def _module():
+        import importlib.util
+
+        path = os.path.abspath(TestAssignmentGrammarIsBounded.SCANNER)
+        spec = importlib.util.spec_from_file_location("grammar_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _straddling_member(self, name, gap):
+        """`NAME =` before a window edge, its value after, `gap` newlines
+        between — the shape that exposed the divergence."""
+        module = self._module()
+        line = "x" * 63 + "\n"
+        body = line * ((module.WINDOW_TARGET_BYTES - 12000) // len(line))
+        body += f"{name} =" + ("\n" if gap else " ") + ("\n" * max(0, gap - 1))
+        body += f'"{self.VALUE}"\n'
+        body += line * (module.WINDOW_TARGET_BYTES // len(line))
+        return body
+
+    @pytest.mark.parametrize("rule,name", [
+        ("credential-assignment", "CLIENT_SECRET"),
+        ("project-credential", "HELIUS_API_KEY"),
+    ])
+    @pytest.mark.parametrize("gap", [0, 1, 2, 5, 20000])
+    def test_streaming_and_whole_string_agree(self, tmp_path, rule, name, gap):
+        module = self._module()
+        body = self._straddling_member(name, gap)
+
+        pattern = next(p for r, p, _ in module.RULES if r == rule)
+        match = pattern.search(body)
+        whole = bool(match) and not module._is_placeholder(match.group(1))
+
+        archive = tmp_path / "g.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("data.txt", body)
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=600,
+        )
+        streaming = result.returncode != 0
+
+        assert streaming == whole, (
+            f"{rule} with {gap} newline(s): whole-string={whole}, "
+            f"streaming={streaming} — the scanners disagree"
+        )
+        assert self.VALUE not in (result.stdout + result.stderr)
+
+    @pytest.mark.parametrize("gap,expected", [(0, True), (1, True), (2, False)])
+    def test_the_separator_allows_at_most_one_newline(self, gap, expected):
+        """Bounding it is what makes the equivalence provable."""
+        module = self._module()
+        pattern = next(p for r, p, _ in module.RULES
+                       if r == "credential-assignment")
+        text = ("CLIENT_SECRET =" + ("\n" if gap else " ")
+                + ("\n" * max(0, gap - 1)) + f'"{self.VALUE}"')
+        assert bool(pattern.search(text)) is expected
+
+    def test_a_single_line_assignment_still_matches(self):
+        module = self._module()
+        pattern = next(p for r, p, _ in module.RULES
+                       if r == "credential-assignment")
+        for text in (f'CLIENT_SECRET="{self.VALUE}"',
+                     f'CLIENT_SECRET = "{self.VALUE}"',
+                     f'"client_secret": "{self.VALUE}"',
+                     f'CLIENT_SECRET:\t"{self.VALUE}"'):
+            assert pattern.search(text), text

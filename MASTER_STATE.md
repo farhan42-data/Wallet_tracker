@@ -19,7 +19,7 @@ Last updated: 2026-08-19 — Phase G2-B I/L verified; bounded adversarial closur
 | **E** Frozen dataset identity | **PASS** | Fingerprint over actual observations + versions; 35 adversarial tests |
 | **F** Research invalidation | **PASS** | Deterministic version comparison; VALID / STALE / UNKNOWN_IDENTITY with per-field reasons |
 | **G** Real-wallet ingestion proof | **UNPROVEN** | Resume/cap/idempotency proven against the paginator contract; no live interrupt/resume run |
-| **H** Real Helius event | **UNPROVEN** | `events_received: 0`. All evidence FIXTURE or INJECTED |
+| **H** Real Helius event | **UNPROVEN** | `events_received: 0`. All evidence FIXTURE or INJECTED. The provenance boundary is now structural (see PROVENANCE), but no real event has arrived |
 | **I** Per-stage latency | **PASS** | Real persisted stage timings at measured boundaries, read back via API; dedicated regression green (see VERIFICATION) |
 | **J** Tenant context | **PARTIAL** | Centralised seam; **not authentication** — see below |
 | **K** Frontend reality audit | **NOT_STARTED** | `/risk` and `/settings` corrected; remaining pages unaudited |
@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1307 collected, 1307 passed, 0 skipped, 0 failed, 0 errors, exit 0, 95.45s** (2026-08-19 17:04:00–17:05:39 PKT) — repeated from a second reset database: 1307 passed, 97.57s, exit 0, zero residue verified by query both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1349 collected, 1349 passed, 0 skipped, 0 failed, 0 errors, exit 0, 109.98s** (2026-08-19 19:32:38–19:34:31 PKT) — repeated from a second reset database: 1349 passed, 109.53s, exit 0, zero residue verified by query both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,14 +108,14 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 1307/1307, 0 failed, 0 errors, 0 skipped, exit 0, **95.45s**; repeated **97.57s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
+| Current-tree local full regression | **PASS** — 1349/1349, 0 failed, 0 errors, 0 skipped, exit 0, **109.98s**; repeated **109.53s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
 | Latest commit | `0d72103` + this phase — see GIT |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 176.2ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 188.8ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
 | Runner concurrency | whole-lifecycle lock — `scripts/testlock.py`, one `O_CREAT\|O_EXCL` write carrying the owner PID |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -386,6 +386,46 @@ tracked members: zero false positives.
 
 ---
 
+## PROVENANCE — WHO MAY SAY `REAL_EXTERNAL` (2026-08-19)
+
+`REAL_EXTERNAL` is the entirety of Gate H's evidence, so the authority to
+apply it is now structurally separate from the string.
+
+**It used to be the string.** The pipeline read
+`event.get("event_source", "UNKNOWN")`, so anything able to build a dict
+could declare itself a genuine chain event. The documentation claimed
+only the ingestion boundary could apply the label while the
+implementation enforced nothing.
+
+The authority is now the **identity of a module-private capability
+object** held by `BlockchainListener`. It is attached to the event at the
+one place an event genuinely arrives from the chain;
+`resolve_event_source` grants `REAL_EXTERNAL` only when the object it
+finds *is* that one. A declared string is never sufficient, and a claimed
+`REAL_EXTERNAL` without the capability is downgraded to `UNKNOWN` rather
+than honoured. `FIXTURE` and `INJECTED` remain self-declared — neither is
+evidence of anything. The four persisted labels are unchanged.
+
+**Acceptance now precedes counting.** `events_received` incremented
+before the subscription was mapped to a wallet, so an unmapped
+subscription could raise Gate H's headline number and produce a
+`REAL_EXTERNAL` event with `wallet_address=None` — an event nobody could
+say whose it was, presented as proof the live path works. A notification
+is now accepted only after: it is a `logsNotification`, has a signature,
+has a subscription id, that id maps to an **active** subscription
+(`-1` means sent-but-unconfirmed and does not qualify), and a wallet
+address is therefore known. Only then are the counters touched and the
+trusted event built. Unattributed and duplicate notifications are counted
+separately and exposed in `health()`.
+
+28 adversarial tests cover this: no dict shape forges the capability, a
+copied event stripped of it loses the label, a JSON round trip loses it,
+unknown/missing/unconfirmed subscriptions are rejected without moving the
+counter, duplicates are counted once, and provenance does not depend on
+what a signature looks like.
+
+---
+
 ## DISTRIBUTABLE ARCHIVE vs WORKING-DIRECTORY ZIP
 
 Two different things have been confused before, so they are named
@@ -431,6 +471,19 @@ admits a newline, so a literal cannot straddle a window whatever its
 length. A single line above 4MB is reported as `unscannable-oversized-line`
 rather than truncated. Equivalence between the two paths is asserted for
 values of 32B, 20KB, 64KB and 500KB.
+
+**Assignment grammar (corrected).** `\s*[:=]\s*` allowed arbitrarily
+many newlines between a credential name and its value, so the two
+scanners were not equivalent: with 20000 blank lines between
+`CLIENT_SECRET =` and its value the whole-string scanner matched and the
+streaming one did not. Reproduced for both the credential-assignment and
+project-credential rules. The separator is now bounded to horizontal
+whitespace plus **at most one** newline — enough for a YAML key with an
+indented value, and inside `OVERLAP_LINES`, so equivalence holds by
+construction. Verified at gaps of 0, 1, 2, 5 and 20000 for both rules.
+The same change closes a pre-existing gap: `"client_secret": "…"`, the
+ordinary JSON form, matched neither the old grammar nor the first
+bounded version.
 
 **Scan coverage (corrected).** The scanner appeared to filter by
 extension, but the tuple ended in `""` and `endswith("")` is always true,

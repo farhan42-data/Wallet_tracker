@@ -35,6 +35,31 @@ PLACEHOLDERS = {
     "placeholder_not_a_real_secret", "sup3rs3cret", "pw", "p",
 }
 
+#: The separator between a credential name and its value.
+#:
+#: Horizontal whitespace, then `:` or `=`, then horizontal whitespace,
+#: then AT MOST ONE newline. Bounding it is what makes the streaming and
+#: whole-string scanners equivalent.
+#:
+#: `\s*` on both sides permitted arbitrarily many newlines between the
+#: name and the value. That is not a real assignment — no configuration
+#: format puts a value twenty thousand lines from its key — but it broke
+#: the invariant: with 20000 blank lines between `CLIENT_SECRET =` and
+#: its value, the whole-string scanner matched and the streaming scanner
+#: did not, because no line-aligned window could hold both ends.
+#: Demonstrated for both the credential-assignment and project-credential
+#: rules before this was bounded.
+#:
+#: One newline is allowed because it is genuinely used — a YAML key with
+#: its value indented on the next line — and two lines sit comfortably
+#: inside OVERLAP_LINES, so the guarantee holds by construction rather
+#: than by luck.
+#: The optional `["']` closes a quoted key, so JSON is covered:
+#: `"client_secret": "…"`. That form matched neither the old grammar nor
+#: the first version of this one, yet config.json is exactly the
+#: innocent-filename case the content scan exists for.
+ASSIGN_SEPARATOR = r"[\"']?[ \t]*[:=][ \t]*(?:\r?\n[ \t]*)?"
+
 #: (rule name, compiled pattern, optional group holding a value to
 #: placeholder-check). Formats only — no project-specific secret is
 #: embedded here, so this file is itself safe to ship.
@@ -92,7 +117,7 @@ RULES = [
             r"SERVICE[_-]?ROLE[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|"
             r"REFRESH[_-]?TOKEN|SESSION[_-]?TOKEN|BEARER[_-]?TOKEN|"
             r"CREDENTIAL|ACCESS[_-]?KEY)"
-            r"[A-Za-z0-9_]*\b\s*[:=]\s*"
+            r"[A-Za-z0-9_]*\b" + ASSIGN_SEPARATOR +
             r"['\"]([A-Za-z0-9_\-\.+/=]{16,})['\"]"
         ),
         1,
@@ -104,7 +129,7 @@ RULES = [
         re.compile(
             r"(?i)\b(?:SUPABASE_SERVICE_ROLE_KEY|SUPABASE_ANON_KEY|"
             r"HELIUS_API_KEY|BIRDEYE_API_KEY|SOLANA_PRIVATE_KEY|"
-            r"WALLET_PRIVATE_KEY)\b\s*[:=]\s*"
+            r"WALLET_PRIVATE_KEY)\b" + ASSIGN_SEPARATOR +
             r"['\"]?([A-Za-z0-9_\-\.+/=]{16,})['\"]?"
         ),
         1,
