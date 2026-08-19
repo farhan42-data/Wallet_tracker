@@ -78,12 +78,21 @@ RULES = [
         # DATABASE_PASSWORD and REFRESH_TOKEN, and would miss the next
         # one too. The value must still be long and non-placeholder, so
         # this does not fire on `password = "changeme"`.
+        # The VALUE must be a quoted literal. Without that requirement
+        # the rule matched ordinary code: `(?i)` let
+        # `[A-Z0-9_]*TOKEN[A-Z0-9_]*` match `token_address`, and
+        # `= parsed.token_out_address` satisfied the value pattern — 23
+        # legitimate application files were flagged. A scanner that cries
+        # wolf gets switched off, and a switched-off scanner protects
+        # nothing.
         re.compile(
-            r"(?i)\b[A-Z0-9_]*"
-            r"(?:SECRET|PASSWORD|PASSWD|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY|"
-            r"SERVICE[_-]?ROLE[_-]?KEY|CREDENTIAL|ACCESS[_-]?KEY)"
-            r"[A-Z0-9_]*\b\s*[:=]\s*"
-            r"['\"]?([A-Za-z0-9_\-\.+/]{16,})['\"]?"
+            r"(?i)\b[A-Za-z0-9_]*"
+            r"(?:SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|"
+            r"SERVICE[_-]?ROLE[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|"
+            r"REFRESH[_-]?TOKEN|SESSION[_-]?TOKEN|BEARER[_-]?TOKEN|"
+            r"CREDENTIAL|ACCESS[_-]?KEY)"
+            r"[A-Za-z0-9_]*\b\s*[:=]\s*"
+            r"['\"]([A-Za-z0-9_\-\.+/=]{16,})['\"]"
         ),
         1,
     ),
@@ -95,7 +104,7 @@ RULES = [
             r"(?i)\b(?:SUPABASE_SERVICE_ROLE_KEY|SUPABASE_ANON_KEY|"
             r"HELIUS_API_KEY|BIRDEYE_API_KEY|SOLANA_PRIVATE_KEY|"
             r"WALLET_PRIVATE_KEY)\b\s*[:=]\s*"
-            r"['\"]?([A-Za-z0-9_\-\.+/]{16,})['\"]?"
+            r"['\"]?([A-Za-z0-9_\-\.+/=]{16,})['\"]?"
         ),
         1,
     ),
@@ -137,6 +146,16 @@ def _is_placeholder(value: str) -> bool:
     # A format slot — {password}, {s}, {self.SENTINEL}, %s, $VAR — is a
     # template, not a secret. This is what test fixtures actually contain.
     if re.match(r"^[{$%<]", lowered) or lowered.endswith("}"):
+        return True
+
+    # An identifier or attribute path is code, not a credential:
+    # `settings.helius_api_key`, `parsed.token_out_address`.
+    #
+    # Tested against the ORIGINAL casing. Lowercasing first was a real
+    # bug: it turned `aB3xQ9zK2mN7pR4t` into something that matches an
+    # all-lowercase identifier, so genuine credentials were dismissed.
+    raw = value.strip().strip("'\"")
+    if re.match(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$", raw):
         return True
 
     # Values that declare themselves fake.

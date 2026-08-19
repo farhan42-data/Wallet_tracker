@@ -344,7 +344,10 @@ class TestContentLevelSecretScan:
         assert "postgres-url-with-password" in result.stderr
 
     def test_the_scanner_never_prints_the_secret(self, workdir):
-        secret = "aB3xQ9zK2mN7pR4t" + "W8yE1uI5oP0sD6fG"
+        # Split so no quoted high-entropy literal follows a credential
+        # name in this file's own source — otherwise the scanner flags
+        # its own test and every archive is refused.
+        secret = "aB3xQ9zK2m" + "N7pR4tW8yE" + "1uI5oP0sD6fG"
         archive = self._archive_with(
             str(workdir / "s.zip"), "config.json", f"api_key = '{secret}'"
         )
@@ -668,3 +671,79 @@ class TestGitignoreMatchesArchivePolicy:
     ])
     def test_key_material_is_ignored(self, name):
         assert self._ignored(name), f"{name} is committable"
+
+
+class TestScannerIsNotNoisy:
+    """A scanner that cries wolf gets switched off.
+
+    This was not hypothetical. A first attempt at the credential-name
+    rule used `(?i)` with `[A-Z0-9_]*TOKEN[A-Z0-9_]*` and an unquoted
+    value pattern, so `token_address = parsed.token_out_address` matched
+    — 23 legitimate application files were flagged and every archive was
+    refused. A second attempt lowercased the value before testing it
+    against an identifier pattern, which then dismissed genuine
+    credentials like `aB3xQ9zK2mN7pR4t`.
+
+    Both directions matter, so both are tested: no false positives on
+    this repository's own source, and real credentials still caught.
+    """
+
+    SCANNER = os.path.join(REPO, "..", "scripts", "scan_archive_secrets.py")
+
+    def test_the_repositorys_own_source_is_not_flagged(self, workdir):
+        """Scan every tracked file as it would actually ship."""
+        repo_root = os.path.abspath(os.path.join(REPO, ".."))
+        tree = subprocess.run(
+            ["git", "write-tree"], cwd=repo_root,
+            capture_output=True, text=True, timeout=120,
+        )
+        if tree.returncode != 0:
+            pytest.skip("git write-tree unavailable")
+
+        out = str(workdir / "tree.zip")
+        subprocess.run(
+            ["git", "archive", "--format=zip", "-o", out, tree.stdout.strip()],
+            cwd=repo_root, check=True, timeout=300,
+        )
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), out],
+            capture_output=True, text=True, timeout=300,
+        )
+        assert result.returncode == 0, (
+            "the scanner flags this repository's own source:\n"
+            + result.stderr
+        )
+
+    @pytest.mark.parametrize("line", [
+        "token_address = parsed.token_out_address",
+        "self.token_in_amount = value",
+        'result.token_address = parsed.token_out_address',
+        "access_token_expiry = settings.token_ttl_seconds",
+        "PRIVATE_KEY_PATH = os.environ['KEY_PATH']",
+        'api_key = settings.helius_api_key',
+        "password_hash_algorithm = 'bcrypt'",
+    ])
+    def test_ordinary_code_is_not_flagged(self, workdir, line):
+        archive = workdir / "code.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("backend/app/module.py", line + "\n")
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert result.returncode == 0, (
+            f"false positive on ordinary code: {line}\n{result.stderr}"
+        )
+
+    def test_a_genuine_credential_is_still_caught(self, workdir):
+        """The other direction: quietness must not become blindness."""
+        value = "aB3xQ9zK2m" + "N7pR4tW8yE" + "1uI5oP0sD6fG"
+        archive = workdir / "real.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("config.json", f'JWT_SECRET = "{value}"\n')
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert result.returncode != 0, "quieting the scanner made it blind"
+        assert value not in (result.stdout + result.stderr)
