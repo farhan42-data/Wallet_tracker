@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1260 collected, 1260 passed, 0 skipped, 0 failed, 0 errors, exit 0, 86.63s** (2026-08-19 15:44:49–15:46:19 PKT) — repeated from a second reset database: 1260 passed, 85.98s, exit 0, zero residue verified by query both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1284 collected, 1284 passed, 0 skipped, 0 failed, 0 errors, exit 0, 88.75s** (2026-08-19 16:26:44–16:28:16 PKT) — repeated from a second reset database: 1284 passed, 87.48s, exit 0, zero residue verified by query both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,14 +108,14 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 1260/1260, 0 failed, 0 errors, 0 skipped, exit 0, **86.63s**; repeated **85.98s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
+| Current-tree local full regression | **PASS** — 1284/1284, 0 failed, 0 errors, 0 skipped, exit 0, **88.75s**; repeated **87.48s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
 | Latest commit | `0d72103` + this phase — see GIT |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 170.0ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 176.2ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
 | Runner concurrency | whole-lifecycle lock — `scripts/testlock.py`, one `O_CREAT\|O_EXCL` write carrying the owner PID |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -358,6 +358,31 @@ Documentation corrected in the same pass: MASTER_STATE and
 `tests/database.py` both still said `localhost` was valid to connect
 through, which stopped being true when P1-A of the previous phase
 narrowed the connection set.
+
+**Scanner hardening correction (2026-08-19).** The content scanner's
+placeholder heuristic could hide real credentials. It dismissed any value
+CONTAINING `fake`, `dummy`, `example`, `redacted`, `placeholder` or
+`xxxx` anywhere inside it, and treated any all-lowercase value as a
+source identifier. Reproduced against the committed scanner: **8 of 10
+malicious fixtures were accepted**, including
+`prefix_fake_XYZZY123456789012345`, a 30-character random lowercase
+credential and a 32-character hex credential. (One case in the report,
+a value containing `secret`, did *not* reproduce — `secret` was never in
+the marker list.)
+
+A placeholder must now be established by explicit FORM: an exact known
+value, a template slot (`{…}`, `${…}`, `<…>`, `%s`), a recognised
+template prefix anchored at the start (`your-`, `changeme`, `replace-`,
+`xxx…`), or a dotted attribute path, which is code rather than data.
+Vocabulary matching is gone, and the identifier rule now requires a dot —
+accepting any long lowercase token as an "identifier" is precisely what
+let random and hex credentials through.
+
+Both directions are permanently regression-tested: 12 credential shapes
+must be detected, 12 genuine placeholders must not, and the scanner must
+never print a matched value. The tests were written first and **failed
+against the committed scanner** before the fix. Self-scan of all 244
+tracked members: zero false positives.
 
 ---
 

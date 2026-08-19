@@ -878,3 +878,78 @@ class TestScannerExecutorCannotBeReplacedViaPath:
                 f"the interpreter is being looked up in PATH again: {line}"
             )
             assert "which python" not in stripped, line
+
+
+class TestPlaceholderHeuristicCannotHideCredentials:
+    """A value is a placeholder because of its FORM, not its vocabulary.
+
+    The heuristic previously dismissed any value containing `fake`,
+    `dummy`, `example`, `redacted`, `placeholder` or `xxxx` anywhere in
+    it, which meant `prefix_fake_XYZZY123456789012345` was accepted. It
+    also treated any all-lowercase value as a source identifier, so a
+    30-character random lowercase credential and a 32-character hex
+    credential were both accepted.
+
+    Eight of these ten cases were accepted by the committed scanner
+    before this change. The exclusions now require an explicit
+    placeholder form: an exact known placeholder, a template slot, or a
+    recognised template prefix.
+    """
+
+    SCANNER = os.path.join(REPO, "..", "scripts", "scan_archive_secrets.py")
+
+    def _scan_line(self, tmp_path, line):
+        archive = tmp_path / "ph.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("config.json", line + "\n")
+        return subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=120,
+        )
+
+    # ── must be DETECTED ────────────────────────────────────────────
+    @pytest.mark.parametrize("label,value", [
+        ("mixed-case random",  "aB3xQ9zK2mN7pR4tW8yE1uI5oP0sD6fG"),
+        ("lowercase random",   "kqmzbrtvwxhdplnfgjscyaeuiotrqm"),
+        ("lowercase hex",      "a3f9c2e8b7d14056af92c3e8b7d14056"),
+        ("uppercase random",   "QWERTYUIOPASDFGHJKLZXCVBNM123456"),
+        ("contains secret",    "mysecretSuperLongRandomValue123456789"),
+        ("contains fake",      "prefix_fake_XYZZY123456789012345"),
+        ("contains example",   "exampleQ9zK2mN7pR4tW8yE1uI5oP0s"),
+        ("contains dummy",     "dummyaB3xQ9zK2mN7pR4tW8yE1uI5"),
+        ("contains redacted",  "redactedK2mN7pR4tW8yE1uI5oP0sD"),
+        ("contains placeholder", "placeholder9zK2mN7pR4tW8yE1uI5"),
+        ("contains xxxx",      "xxxxQ9zK2mN7pR4tW8yE1uI5oP0sD6"),
+        ("base64-ish",         "dGhpc2lzYXNlY3JldHZhbHVlMTIzNDU2"),
+    ])
+    def test_credential_material_is_detected(self, tmp_path, label, value):
+        result = self._scan_line(tmp_path, f'CLIENT_SECRET = "{value}"')
+        assert result.returncode != 0, (
+            f"{label} was accepted as a placeholder: a credential can hide "
+            f"simply by containing a suspicious word"
+        )
+        assert value not in (result.stdout + result.stderr), (
+            "the scanner printed the value it found"
+        )
+
+    # ── must NOT be detected ────────────────────────────────────────
+    @pytest.mark.parametrize("label,line", [
+        ("your- prefix",       'HELIUS_API_KEY=your-helius-api-key'),
+        ("your- prefix 2",     'SUPABASE_ANON_KEY=your-supabase-anon-key'),
+        ("angle template",     'REFRESH_TOKEN = "<YOUR_TOKEN_HERE>"'),
+        ("brace template",     'API_KEY = "{placeholder}"'),
+        ("shell template",     'AUTH_TOKEN = "${TOKEN}"'),
+        ("printf template",    'CLIENT_SECRET = "%s"'),
+        ("exact placeholder",  'DATABASE_PASSWORD = "postgres"'),
+        ("changeme",           'CLIENT_SECRET = "changeme"'),
+        ("attribute path",     'api_key = settings.helius_api_key'),
+        ("identifier value",   'token_address = parsed.token_out_address'),
+        ("quoted attr path",   'API_KEY = "settings.helius_api_key"'),
+        ("sentinel",           'CLIENT_SECRET = "S3NT1NEL_NOT_A_REAL_SECRET"'),
+    ])
+    def test_genuine_placeholders_are_not_flagged(self, tmp_path, label, line):
+        result = self._scan_line(tmp_path, line)
+        assert result.returncode == 0, (
+            f"false positive on {label}: the scanner must stay usable\n"
+            + result.stderr
+        )

@@ -131,41 +131,59 @@ CHUNK_OVERLAP = 8 * 1024
 
 
 def _is_placeholder(value: str) -> bool:
-    """True when the value is evidently not a real credential.
+    """True when the value is a placeholder BY FORM, not by vocabulary.
 
-    Conservative on purpose. A scanner that flags every test fixture gets
-    switched off, and a switched-off scanner protects nothing — so the
-    exclusions here are for values that ANNOUNCE themselves as fake:
-    a known placeholder word, a template slot, or a name containing a
-    marker like SENTINEL / NOT_A_REAL / PLACEHOLDER.
+    The distinction matters. An earlier version dismissed any value
+    containing `fake`, `dummy`, `example`, `redacted`, `placeholder` or
+    `xxxx` anywhere inside it, so `prefix_fake_XYZZY123456789012345` was
+    accepted — a real credential could hide by containing a suspicious
+    word. It also treated any all-lowercase value as a source identifier,
+    which accepted 30-character random lowercase and 32-character hex
+    credentials.
+
+    A placeholder must now ANNOUNCE itself structurally:
+
+      - it is one of a short list of exact known values;
+      - it is a template slot: {...}, ${...}, <...>, %s;
+      - it begins with a recognised template prefix: your-, change,
+        replace, xxx;
+      - it is a dotted attribute path, which is code rather than data.
+
+    Everything else is treated as credential material. The scanner must
+    not become quiet by becoming blind.
     """
-    lowered = value.strip().strip("'\"").lower()
+    raw = value.strip().strip("'\"")
+    lowered = raw.lower()
+
+    # 1 — exact known values. Matched whole, never as substrings.
     if lowered in PLACEHOLDERS:
         return True
 
-    # A format slot — {password}, {s}, {self.SENTINEL}, %s, $VAR — is a
-    # template, not a secret. This is what test fixtures actually contain.
-    if re.match(r"^[{$%<]", lowered) or lowered.endswith("}"):
+    # 2 — template slots. `{token}`, `${TOKEN}`, `<YOUR_TOKEN>`, `%s`,
+    #     and f-string fragments such as `{self.SENTINEL}`.
+    if re.match(r"^[{<]", raw) or raw.startswith("${") or raw.startswith("%"):
+        return True
+    if raw.endswith("}") and "{" in raw:
+        return True
+    if raw.endswith(">") and raw.startswith("<"):
         return True
 
-    # An identifier or attribute path is code, not a credential:
-    # `settings.helius_api_key`, `parsed.token_out_address`.
+    # 3 — template prefixes, anchored at the START so a credential
+    #     cannot qualify by containing one somewhere in the middle.
+    if re.match(r"^(your[-_]|change[-_]?me|replace[-_]|x{3,}$|x{3,}[-_])", lowered):
+        return True
+
+    # 4 — a dotted attribute path is source code, not a credential:
+    #     `settings.helius_api_key`, `parsed.token_out_address`.
     #
-    # Tested against the ORIGINAL casing. Lowercasing first was a real
-    # bug: it turned `aB3xQ9zK2mN7pR4t` into something that matches an
-    # all-lowercase identifier, so genuine credentials were dismissed.
-    raw = value.strip().strip("'\"")
-    if re.match(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$", raw):
+    #     A DOT is required. Accepting any all-lowercase token as an
+    #     "identifier" is what let random lowercase and hex credentials
+    #     through, since those are indistinguishable from a long
+    #     identifier by shape alone.
+    if re.match(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)+$", raw):
         return True
 
-    # Values that declare themselves fake.
-    for marker in ("sentinel", "not_a_real", "not-a-real", "placeholder",
-                   "fake", "dummy", "example", "redacted", "xxxx"):
-        if marker in lowered:
-            return True
-
-    # your-…, <…>, xxx…, change-me style templates
-    return bool(re.match(r"^(your[-_]|x{3,}|change|replace)", lowered))
+    return False
 
 
 def scan_archive(path: str) -> list:
