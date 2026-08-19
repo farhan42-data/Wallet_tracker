@@ -1045,3 +1045,144 @@ class TestEveryMemberIsScanned:
         with zipfile.ZipFile(out) as handle:
             for name in members:
                 handle.read(name).decode("utf-8", errors="ignore")
+
+
+class TestStreamingHasNoSmallerDetectionDomain:
+    """Streaming must not miss what a whole-string scan would find.
+
+    Byte windows with a fixed 8KB overlap were not structurally safe. A
+    credential value is unbounded in length, so a value longer than the
+    overlap, positioned to straddle a window boundary, appeared in no
+    single window: the first lacked the closing quote and the carried
+    tail began after the assignment had already started. Demonstrated
+    with a 20KB value 10KB before the 1MB boundary — found by the
+    whole-string scanner, missed by the streaming one.
+
+    Widening the overlap only moves the threshold. Windows are now
+    aligned to LINES, which removes the failure mode: no value charset in
+    RULES admits a newline, so a credential literal always lives on one
+    line and can never straddle a window.
+    """
+
+    SCANNER = os.path.join(REPO, "..", "scripts", "scan_archive_secrets.py")
+
+    @staticmethod
+    def _module():
+        import importlib.util
+
+        path = os.path.abspath(TestStreamingHasNoSmallerDetectionDomain.SCANNER)
+        spec = importlib.util.spec_from_file_location("scan_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _member(self, value_len, offset_before_boundary, total_mb=3,
+                secret=True):
+        module = self._module()
+        value = ("aB3xQ9zK2m" * ((value_len // 10) + 1))[:value_len]
+        line = f'CLIENT_SECRET = "{value}"\n' if secret else "harmless\n"
+        start = module.WINDOW_TARGET_BYTES - offset_before_boundary
+        body = ("f" * start) + line
+        body += "g" * (total_mb * 1024 * 1024 - len(body))
+        assert len(body) > module.MAX_MEMBER_BYTES, "must take the streaming path"
+        return body, value
+
+    def _scan(self, tmp_path, body):
+        archive = tmp_path / "s.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("data.txt", body)
+        return subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=600,
+        )
+
+    @pytest.mark.parametrize("value_len,offset", [
+        (20 * 1024, 10 * 1024),      # the demonstrated case
+        (64 * 1024, 32 * 1024),
+        (500 * 1024, 256 * 1024),
+        (32, 16),                    # ordinary credential at the boundary
+    ])
+    def test_streaming_agrees_with_a_whole_string_scan(
+        self, tmp_path, value_len, offset
+    ):
+        """The invariant, stated directly."""
+        module = self._module()
+        body, value = self._member(value_len, offset)
+
+        pattern = next(p for rule, p, _ in module.RULES
+                       if rule == "credential-assignment")
+        match = pattern.search(body)
+        whole_string_finds_it = bool(match) and not module._is_placeholder(
+            match.group(1)
+        )
+        assert whole_string_finds_it, "the fixture is not a detectable secret"
+
+        result = self._scan(tmp_path, body)
+        assert result.returncode != 0, (
+            f"a {value_len}-byte credential straddling a window was missed by "
+            f"the streaming path but found by a whole-string scan"
+        )
+        assert value not in (result.stdout + result.stderr)
+
+    def test_a_large_member_with_no_secret_stays_clean(self, tmp_path):
+        body, _ = self._member(32, 16, secret=False)
+        assert self._scan(tmp_path, body).returncode == 0
+
+    def test_an_oversized_single_line_is_reported_not_skipped(self, tmp_path):
+        """The bounded case is explicit, and fails closed.
+
+        A line larger than MAX_LINE_BYTES cannot be buffered without
+        unbounded memory. It is reported as unscannable rather than
+        silently truncated, which would be a fail-open miss.
+        """
+        module = self._module()
+        body = "h" * (module.MAX_LINE_BYTES + 1024)      # one line, no newline
+        result = self._scan(tmp_path, body)
+        assert result.returncode != 0, (
+            "an unscannable oversized line was treated as clean"
+        )
+        assert "unscannable-oversized-line" in result.stderr
+
+    def test_windows_are_line_aligned(self, tmp_path):
+        """Structural: every window boundary falls on a line break.
+
+        A window that ends mid-line is what allowed a value to be split.
+        """
+        module = self._module()
+        body = "".join(f"line {i} padding padding padding\n" for i in range(80000))
+        archive = tmp_path / "w.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("data.txt", body)
+
+        with zipfile.ZipFile(archive) as handle:
+            windows = list(module._stream_chunks(handle, "data.txt"))
+        assert len(windows) > 1, "the fixture did not produce multiple windows"
+        for window in windows[:-1]:
+            assert window.endswith("\n"), "a window ended mid-line"
+
+    def test_the_scanner_cli_actually_runs(self, tmp_path):
+        """The entry point must exist.
+
+        An edit once removed main() and the __main__ guard, so the CLI
+        exited 0 without scanning anything — every archive would have
+        passed. Nothing else in the suite noticed, because a no-op
+        scanner looks exactly like a clean one.
+        """
+        module = self._module()
+        assert hasattr(module, "main"), "scan_archive_secrets.py has no main()"
+
+        with open(os.path.abspath(self.SCANNER)) as handle:
+            assert '__name__ == "__main__"' in handle.read(), (
+                "the script has no entry point and would silently do nothing"
+            )
+
+        # And prove it end to end: a known secret must exit non-zero.
+        archive = tmp_path / "cli.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr("config.json",
+                            'CLIENT_SECRET = "aB3xQ9zK2m' + 'N7pR4tW8yE1uI5oP0sD6fG"\n')
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(self.SCANNER), str(archive)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert result.returncode == 1, "the CLI did not report a known secret"

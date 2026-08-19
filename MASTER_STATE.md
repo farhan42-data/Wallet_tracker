@@ -37,7 +37,7 @@ the current tree. No result below is inferred from code inspection.
 | Targeted entry-point | `pytest tests/integration/test_trace_entrypoint_e2e.py -q` | 15 passed, 0 failed, 0 skipped, 29m15s |
 | Affected integration + unit | `pytest tests/integration/{test_activity_e2e,test_live_to_paper,test_wallet_removal}.py tests/unit/{test_g2b_observability,test_paper_executor,test_analytics,test_runtime_state}.py -q` | 127 passed, 0 failed, exit 0, 10m30s |
 | Full regression (Supabase, historical) | `pytest tests/ -v` | **652 collected, 652 passed, 0 failed, 0 errors, exit 0, 26m33s** (2026-08-17 21:07:45–21:34:19 PKT) — **predates** the REAL_EXTERNAL and SELL-execution corrections |
-| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1299 collected, 1299 passed, 0 skipped, 0 failed, 0 errors, exit 0, 92.75s** (2026-08-19 16:44:05–16:45:40 PKT) — repeated from a second reset database: 1299 passed, 91.56s, exit 0, zero residue verified by query both times |
+| **Full regression (local, current tree)** | `./scripts/test-local.sh` | **1307 collected, 1307 passed, 0 skipped, 0 failed, 0 errors, exit 0, 95.45s** (2026-08-19 17:04:00–17:05:39 PKT) — repeated from a second reset database: 1307 passed, 97.57s, exit 0, zero residue verified by query both times |
 
 The targeted run predates the SKIP-path test and so shows 15 of the
 current 16; that test's first execution is inside the full regression
@@ -108,14 +108,14 @@ its rows.
 |---|---|
 | Test database | **LOCAL POSTGRESQL TEST INSTANCE** — PostgreSQL 16.15, `127.0.0.1:5433/wallet_autopilot_test` |
 | Command | `./scripts/test-local.sh` |
-| Current-tree local full regression | **PASS** — 1299/1299, 0 failed, 0 errors, 0 skipped, exit 0, **92.75s**; repeated **91.56s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
+| Current-tree local full regression | **PASS** — 1307/1307, 0 failed, 0 errors, 0 skipped, exit 0, **95.45s**; repeated **97.57s**; zero residue verified by query both times; clean under `-W error::DeprecationWarning` |
 | Latest commit | `0d72103` + this phase — see GIT |
 | Previously, on Supabase | 27–50 minutes, with non-reproducible transport failures |
 | Measured RTT | local **p50 0.493ms** vs Supabase **~940ms** |
 | Readiness | `pg_isready` polled, never a fixed sleep |
 | Determinism | database dropped and recreated per run; container stays warm |
 | Schema | `Base.metadata.create_all` then **`alembic upgrade head`** — the chain genuinely executes; `alembic current` == `alembic heads` == `0007_trace_notes` |
-| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 174.2ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
+| Remote acceptance | `scripts/test-supabase.sh` — **8/8 read-only against Supabase**, RTT p50 176.2ms, host-bound project identity verified **in Python**, remote at `0007_trace_notes`; read-only proven from the parsed SQL, not the docstring |
 | Runner concurrency | whole-lifecycle lock — `scripts/testlock.py`, one `O_CREAT\|O_EXCL` write carrying the owner PID |
 
 Three database roles are now distinct: local development (`:5432`), local
@@ -419,11 +419,25 @@ Current artifact verification, 244 members:
 | missing `backend/venv` | **fails closed** — refuses, produces no archive |
 | every member scanned | **yes** — no file-type filter; see the note below |
 
+**Streaming boundary (corrected).** The streaming path had a smaller
+detection domain than the whole-string path. Credential values are
+unbounded in length, so a value longer than the fixed 8KB overlap and
+positioned to straddle a window appeared in no single window — the first
+lacked the closing quote and the carried tail began after the assignment
+had started. Demonstrated with a 20KB value 10KB before the 1MB boundary:
+found whole-string, missed streaming. Widening the overlap only moves the
+threshold, so windows are now aligned to **lines** — no value charset
+admits a newline, so a literal cannot straddle a window whatever its
+length. A single line above 4MB is reported as `unscannable-oversized-line`
+rather than truncated. Equivalence between the two paths is asserted for
+values of 32B, 20KB, 64KB and 500KB.
+
 **Scan coverage (corrected).** The scanner appeared to filter by
 extension, but the tuple ended in `""` and `endswith("")` is always true,
 so it already scanned everything while the comment claimed binaries were
 skipped. Investigated rather than assumed: the archive is source only
-(195 files, no binaries); a credential planted in `Dockerfile`,
+(no binary members; the exact set is enumerated by the artifact check
+rather than fixed in prose); a credential planted in `Dockerfile`,
 `.gitignore`, `script.py.mako` or a `.lock` file is detected today and
 would **not** be under an extension allowlist; and binary content
 produces zero false positives (256KB random bytes, a PNG-like blob, a

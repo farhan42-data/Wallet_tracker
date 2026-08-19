@@ -45,7 +45,7 @@ isolation. It now runs locally.
 
     ./scripts/test-local.sh          # the ordinary regression
 
-- **1299 tests, ~93s**, twice consecutively from a reset database, zero
+- **1307 tests, ~96s**, twice consecutively from a reset database, zero
   residue verified by query, clean under `-W error::DeprecationWarning`.
 - Local test database: PostgreSQL 16.15 at
   `127.0.0.1:5433/wallet_autopilot_test`, disposable, tmpfs, dropped and
@@ -82,7 +82,8 @@ Archives come only from `./scripts/make-archive.sh`. It builds from
 `git archive HEAD`, excludes every path component beginning with `.env`
 (files and directories) except `.env.example`, and content-scans members
 for secrets under innocent filenames — streaming large ones rather than
-skipping them. A value counts as a placeholder only by explicit form
+skipping them — in line-aligned windows, so a credential literal cannot
+be split across a window boundary whatever its length. A value counts as a placeholder only by explicit form
 (exact known value, template slot, template prefix, dotted attribute
 path); it is never dismissed for merely containing a word like `fake` or
 `example`, which previously let real credentials through. The scanner is extracted from HEAD, not the working tree; its

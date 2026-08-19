@@ -21,6 +21,7 @@ password — and known placeholders are allowed explicitly.
 
 from __future__ import annotations
 
+import io
 import re
 import sys
 import zipfile
@@ -121,7 +122,10 @@ RULES = [
 #: Scanning everything is the correct policy here, established by
 #: inspection rather than assumption:
 #:
-#:  - The distributable archive is source only: 195 members, no binaries.
+#:  - The distributable archive is source only, with no binary members.
+#:    Its exact contents are enumerated by the artifact check in
+#:    scripts/make-archive.sh rather than fixed here, so this note cannot
+#:    drift as the repository grows.
 #:  - Extensionless members carry real secrets. `backend/Dockerfile` can
 #:    hold `ENV API_KEY=...`; a credential planted in `Dockerfile`,
 #:    `.gitignore`, `script.py.mako` or a `.lock` file is detected today
@@ -140,13 +144,38 @@ RULES = [
 #: over-scanning is wasted work, not a wrong answer. The cost of
 #: under-scanning is a shipped credential.
 
+#: Members above this are streamed rather than read whole. Skipping was
+#: a fail-OPEN condition: a secret in a 3MB file was never looked at.
 MAX_MEMBER_BYTES = 2 * 1024 * 1024
 
-#: Chunk size and overlap for streaming a large member. The overlap must
-#: exceed the longest pattern so a match cannot be split across a
-#: boundary and missed.
-CHUNK_BYTES = 1024 * 1024
-CHUNK_OVERLAP = 8 * 1024
+#: Streaming windows are aligned to LINE boundaries, not byte offsets.
+#:
+#: Byte windows with a fixed overlap were not structurally safe. Every
+#: value charset in RULES excludes newline, so a credential literal
+#: always lives on one line — but a byte window could still split one.
+#: Demonstrated: a 20KB value placed 10KB before the 1MB boundary was
+#: found by the whole-string scanner and missed by the streaming one,
+#: because no window held both the opening `NAME = "` and the closing
+#: quote, and the 8KB overlap began after the assignment had started.
+#: Widening the overlap only moves that threshold; it cannot remove it,
+#: because the value length is unbounded.
+#:
+#: Aligning to lines removes the failure mode instead of postponing it: a
+#: match can never straddle a window, whatever the value's length. The
+#: few-line overlap covers the one cross-line construct the rules allow —
+#: `\s*` around the `[:=]` separator, so `NAME =` and its value may sit
+#: on adjacent lines.
+WINDOW_TARGET_BYTES = 1024 * 1024
+OVERLAP_LINES = 4
+
+#: One logical line this large is a blob, not source. Rather than
+#: truncate it silently — a fail-open miss — the member is reported as
+#: unscannable. Bounded, explicit and tested.
+MAX_LINE_BYTES = 4 * 1024 * 1024
+
+
+class OversizedLine(RuntimeError):
+    """A single line too large to scan without unbounded buffering."""
 
 
 def _is_placeholder(value: str) -> bool:
@@ -213,47 +242,66 @@ def scan_archive(path: str) -> list:
                 continue
             name = info.filename
 
+            seen = set()
             try:
                 if info.file_size <= MAX_MEMBER_BYTES:
                     chunks = iter([archive.read(name).decode("utf-8", errors="ignore")])
                 else:
-                    # Streamed with overlap so a pattern spanning a chunk
-                    # boundary is still found. Nothing is skipped for
-                    # being large, and the generator is consumed lazily —
-                    # materialising it would hold the whole member in
-                    # memory and defeat the point of streaming.
+                    # Consumed lazily; materialising it would hold the
+                    # whole member in memory and defeat the streaming.
                     chunks = _stream_chunks(archive, name)
+
+                # Iterated INSIDE the try, because the generator reads
+                # lazily — a failure surfaces here, not at creation.
+                for text in chunks:
+                    for rule, pattern, value_group in RULES:
+                        if rule in seen:
+                            continue
+                        for match in pattern.finditer(text):
+                            if value_group is not None:
+                                if _is_placeholder(match.group(value_group)):
+                                    continue
+                            findings.append((name, rule))
+                            seen.add(rule)
+                            break
+            except OversizedLine:
+                findings.append((name, "unscannable-oversized-line"))
             except Exception as exc:
                 # Fail closed: a member that cannot be read is not cleared.
                 findings.append((name, f"unreadable-member:{type(exc).__name__}"))
-                continue
-
-            seen = set()
-            for text in chunks:
-                for rule, pattern, value_group in RULES:
-                    if rule in seen:
-                        continue
-                    for match in pattern.finditer(text):
-                        if value_group is not None:
-                            if _is_placeholder(match.group(value_group)):
-                                continue
-                        findings.append((name, rule))
-                        seen.add(rule)
-                        break
     return findings
 
 
 def _stream_chunks(archive, name):
-    """Yield overlapping text chunks of a large member."""
-    tail = ""
+    """Yield overlapping windows of a large member, aligned to lines.
+
+    A credential literal cannot contain a newline — no value charset in
+    RULES admits one — so a line is the natural atom. Windows therefore
+    never split a match, however long the value is, and memory stays
+    bounded by the window rather than by the member.
+    """
+    window = []
+    size = 0
     with archive.open(name) as handle:
-        while True:
-            block = handle.read(CHUNK_BYTES)
-            if not block:
-                break
-            text = tail + block.decode("utf-8", errors="ignore")
-            yield text
-            tail = text[-CHUNK_OVERLAP:]
+        stream = io.TextIOWrapper(
+            handle, encoding="utf-8", errors="ignore", newline=""
+        )
+        for line in stream:
+            if len(line) > MAX_LINE_BYTES:
+                raise OversizedLine(
+                    f"{name}: a single line exceeds {MAX_LINE_BYTES} bytes"
+                )
+            window.append(line)
+            size += len(line)
+            if size >= WINDOW_TARGET_BYTES:
+                yield "".join(window)
+                # Carry a few lines so the one cross-line construct the
+                # rules allow — `NAME =` and its value on adjacent lines —
+                # is still seen whole.
+                window = window[-OVERLAP_LINES:]
+                size = sum(len(part) for part in window)
+    if window:
+        yield "".join(window)
 
 
 def main() -> int:
