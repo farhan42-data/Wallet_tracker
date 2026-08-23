@@ -161,3 +161,78 @@ def derive_states(
         last_error=getattr(wallet, "last_ingestion_error", None),
         counts_as_evidence=(provenance == "REAL"),
     )
+
+
+# ── Post-ingestion status: MONITORING is not an analysis verdict ────
+
+def status_after_ingestion(trades_reconstructed: int):
+    """The `status` a wallet takes once its history has been ingested.
+
+    THE ONE DEFINITION. Both ingestion paths — the durable
+    `IngestionWorker` and the legacy `worker/jobs.py` pipeline — call
+    this, so they cannot drift into two answers about when a wallet is
+    monitored.
+
+    Always MONITORING. That is the change, and it is deliberate.
+
+    Both call sites previously read:
+
+        status = MONITORING if analysis.trades_reconstructed else DISABLED
+
+    which made a FORWARD-looking capability conditional on a
+    BACKWARD-looking analysis. A wallet whose history contained no
+    reconstructable trade was set DISABLED, and `sync_subscriptions`
+    only ever subscribes `status == MONITORING`, so it was never
+    watched again — no WebSocket subscription, no observations, no
+    signals, nothing. Adding a wallet and having the system silently
+    decline to watch it is the single most direct way the core product
+    journey fails.
+
+    Reproduced in production: `9WzDXwBbmkg8…` holds 299 stored
+    transactions, reconstructed 0 trades, and sits DISABLED.
+    Reconstruction returning zero is common and says nothing about
+    whether the wallet will trade NEXT — it happens when the history is
+    transfers rather than swaps, when it predates the tokens we can
+    price, or when pagination stopped short.
+
+    "Can this wallet be scored?" is a real and separate question. It is
+    already answered separately by `analysis_status()` above
+    (NOT_ANALYSED / INSUFFICIENT_HISTORY / QUALIFIED) and reported on
+    its own axis by `derive_states`, which is the whole reason those six
+    independent states exist. Overloading `status` with it defeated that
+    separation.
+
+    Copy-worthiness is enforced later and elsewhere, at the DECISION
+    stage, where `StrategyRuntime` returns WATCH for an unscorable
+    wallet and SKIP for a low-scoring one — with a persisted reason. A
+    wallet we watch but do not copy is a normal, visible, explainable
+    state. A wallet we silently stopped watching is not.
+
+    `trades_reconstructed` is still taken as a parameter and returned
+    alongside the status, so callers keep recording the analysis outcome
+    rather than discarding it.
+    """
+    from app.models.wallet import WalletStatus
+
+    return WalletStatus.MONITORING
+
+
+def analysis_note(trades_reconstructed: int) -> str:
+    """Operator-facing explanation of what the analysis found.
+
+    Written to a SystemEvent by both ingestion paths so "we are watching
+    this wallet but cannot score it yet" is recorded as a fact rather
+    than inferred from an absent metrics row.
+    """
+    if trades_reconstructed > 0:
+        return (
+            f"Ingestion complete: {trades_reconstructed} trade(s) "
+            f"reconstructed. Wallet is now MONITORING."
+        )
+    return (
+        "Ingestion complete but no trades could be reconstructed from the "
+        "stored history. The wallet is MONITORING regardless — future "
+        "activity will still be detected — but it cannot be scored yet, "
+        "so copy decisions will report INSUFFICIENT_EVIDENCE (WATCH) "
+        "until enough completed trades exist."
+    )

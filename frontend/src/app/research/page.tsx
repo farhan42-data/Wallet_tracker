@@ -16,6 +16,7 @@ import {
   getTrackedWallets,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { STEADY_MS } from "@/lib/swr";
 
 const POLL_INTERVAL_MS = 2000;
 const POLL_TIMEOUT_MS = 30 * 60 * 1000; // §12
@@ -62,7 +63,7 @@ export default function ResearchPage() {
   const { data: previousRuns, mutate: refreshRuns } = useSWR<{
     backtests: BacktestRow[];
     total: number;
-  }>("backtests-list", getBacktests, { refreshInterval: 10000 });
+  }>("backtests-list", getBacktests, { refreshInterval: STEADY_MS });
 
   const today = new Date();
   const yearAgo = new Date(today.getTime() - 365 * 86400000);

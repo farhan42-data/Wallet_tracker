@@ -36,6 +36,26 @@ from app.services.runtime import state as runtime_state
 from app.services.activity.service import fetch_activity, fetch_summary
 from tests.integration.namespace import create_namespace, destroy_namespace
 
+
+@pytest.fixture(autouse=True)
+def _kill_switch_open(monkeypatch):
+    """Hold the deployment kill switch OPEN for this module.
+
+    These tests exercise the copy CHAIN, and several call
+    `_handle_source_buy` / `_handle_source_sell` directly, bypassing the
+    central execution gate in `handle_wallet_event`. Since BLOCKER 0 the
+    risk engine also receives the real `trading_enabled` value, so with
+    the machine's `.env` (TRADING_ENABLED=false) every one of them would
+    stop at a risk veto and prove nothing about the chain. The gate
+    itself is covered by test_execution_gate.py and
+    test_execution_authority.py.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "TRADING_ENABLED", True)
+
+
+
 # The wallet address and token are generated per namespace. They are
 # still structurally VALID base58 (32 bytes) — an earlier literal was not
 # decodable, so provenance classified it SYNTHETIC, G2 excluded its

@@ -60,9 +60,50 @@ async def get_portfolio_overview(
 
     state = await runtime.get_state(db, DEFAULT_USER_ID)
 
+    # ── Real P&L, per ledger ────────────────────────────────────────
+    #
+    # This block used to be five hardcoded nulls with a note saying
+    # portfolio value could not be computed. That was honest at the
+    # time — there was no execution wallet and no mark-to-market — and
+    # it is no longer true: `services/portfolio/pnl.py` computes
+    # realised P&L from settled positions and unrealised P&L from
+    # router exit quotes.
+    #
+    # Nulls have NOT been replaced with zeros. They now appear only
+    # where a figure is genuinely unknown — an open position with no
+    # quotable route — and each carries its reason.
+    from app.services.portfolio.pnl import copy_trading_summary
+
+    pnl = await copy_trading_summary(db, DEFAULT_USER_ID)
+    paper, live = pnl["paper"], pnl["live"]
+
+    # The ledger the user is actually operating decides which figures
+    # head the dashboard. Both are always returned in full below, so
+    # nothing is hidden — this only chooses what "the" number means
+    # under the current mode.
+    primary = live if state.trading_mode == "LIVE" else paper
+
     return {
-        # Equity/P&L require an execution wallet balance feed, which is not
-        # configured. Reported as null rather than a fabricated 0.00 (§93).
+        # ── Headline, in SOL, from the ledger in play ───────────────
+        "ledger": primary["ledger"],
+        "realized_pnl_sol": primary["realized_pnl_sol"],
+        "unrealized_pnl_sol": primary["unrealized_pnl_sol"],
+        "total_pnl_sol": primary["total_pnl_sol"],
+        "invested_sol": primary["invested_sol"],
+        "portfolio_value_sol": primary["marked_value_sol"],
+        "win_rate": primary["win_rate"],
+        "unmarked_positions": primary["unmarked_positions"],
+        "pnl_notes": primary["notes"],
+
+        # Both ledgers, always, never summed.
+        "pnl": pnl,
+
+        # ── USD is still a SEPARATE, WEAKER claim ───────────────────
+        #
+        # SOL_USD_REFERENCE_RATE is a configured constant, not a price
+        # feed. Converting through it and presenting the result as a
+        # dollar P&L would dress a guess as a measurement, so the USD
+        # fields stay null and say why.
         "total_equity_usd": None,
         "daily_pnl_usd": None,
         "total_pnl_usd": None,
@@ -70,7 +111,10 @@ async def get_portfolio_overview(
         "exposure_pct": None,
         "equity_available": False,
         "equity_unavailable_reason": (
-            "No execution wallet connected — portfolio value cannot be computed."
+            "P&L is reported in SOL. USD conversion needs a live price "
+            "oracle; SOL_USD_REFERENCE_RATE is a configured constant, "
+            "not a feed, so a USD figure would be a guess presented as "
+            "a measurement."
         ),
         "open_positions": counts["open_positions"],
         "today_signals": counts["today_signals"],

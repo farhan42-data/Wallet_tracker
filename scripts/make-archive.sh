@@ -185,6 +185,23 @@ fi
 
 echo "archive:  $OUT"
 echo "files:    $(wc -l < "$LISTING" | tr -d ' ')"
+# NOTE ON scripts/verify_archive.py
+#
+# That script gates an archive produced by ANY means — the actual gap
+# this repository hit, where a reviewer received a working-directory ZIP
+# containing a real .env. It is deliberately NOT invoked from here.
+#
+# The checks above are already stronger for THIS path: the interpreter is
+# a validated absolute venv python (not PATH-resolved), and the content
+# scanner is extracted from `git show HEAD:` so a hostile working-tree
+# scanner cannot be substituted. Calling verify_archive.py from the
+# working tree would bypass both, which is what an earlier revision of
+# this file did — and it broke
+# `test_a_clean_archive_still_succeeds_under_a_hostile_path`.
+#
+# Use it on artifacts you did not build here:
+#     backend/venv/bin/python scripts/verify_archive.py <archive.zip>
+
 echo "verified: no .env* except .env.example; no venv, node_modules,"
 echo "          __MACOSX, .next, PEM/key material; content scanned for"
 echo "          embedded secrets. Listing fully consumed, unzip status"

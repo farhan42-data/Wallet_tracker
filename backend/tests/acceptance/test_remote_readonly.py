@@ -27,12 +27,16 @@ import app.core.database as db_module
 pytestmark = pytest.mark.asyncio
 
 #: The head this repository expects. Updated when a migration is added.
-EXPECTED_HEAD = "0007_trace_notes"
+EXPECTED_HEAD = "0017_intent_submitted_signature"
 
 #: Tables the application cannot function without.
 REQUIRED_TABLES = (
     "users", "tracked_wallets", "wallet_transactions", "wallet_trades",
     "signals", "decisions", "risk_events", "trade_intents",
+    # The real execution ledger. Added with 0015: without these the
+    # system can decide to copy a trade and has nowhere to record
+    # that it did.
+    "execution_wallets",
     "paper_orders", "paper_positions", "pipeline_traces",
     "system_runtime_state", "audit_logs",
 )
@@ -67,6 +71,11 @@ class TestSchemaAgreement:
         expected = {
             "signals", "decisions", "risk_events", "trade_intents",
             "paper_orders", "paper_positions", "pipeline_traces",
+            # The real execution ledger joined the chain in 0015. A live
+            # copy trade is only traceable end to end if its execution
+            # and position carry the same correlation id as the signal
+            # and decision that produced them.
+            "executions", "user_positions",
         }
         assert expected <= rows, f"correlation_id missing from {expected - rows}"
 

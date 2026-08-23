@@ -10,6 +10,7 @@ import {
   getRecentDecisions,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { STEADY_MS } from "@/lib/swr";
 
 function StatCard({
   label,
@@ -50,13 +51,13 @@ export default function OverviewPage() {
   const { data, error, isLoading } = useSWR<PortfolioOverview>(
     "portfolio-overview",
     getPortfolioOverview,
-    { refreshInterval: 10000 }
+    { refreshInterval: STEADY_MS }
   );
 
   const { data: decisions } = useSWR<{ decisions: DecisionRow[] }>(
     "overview-decisions",
     () => getRecentDecisions(10),
-    { refreshInterval: 10000 }
+    { refreshInterval: STEADY_MS }
   );
 
   if (error) {

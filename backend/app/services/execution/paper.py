@@ -192,7 +192,12 @@ class PaperExecutor(BaseExecutor):
                 accepted=False, reason="Position size resolved to zero."
             )
 
-        idempotency_key = f"paper:BUY:{source_signature}"
+        # Wallet-scoped: one chain transaction can involve several tracked
+        # wallets, and an unscoped key made the second wallet's entry look
+        # like a replay of the first (BLOCKER 3/5).
+        idempotency_key = (
+            f"paper:BUY:{source_wallet_address}:{source_signature}"
+        )
 
         fill_price = self.fill_model.buy_fill(observed_price_sol)
         fees = self.fill_model.fee_sol(notional_sol)
@@ -424,13 +429,27 @@ class PaperExecutor(BaseExecutor):
 
 
 async def find_open_positions_for_token(
-    db: AsyncSession, user_id: uuid.UUID, token_address: str
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    token_address: str,
+    *,
+    source_wallet_address: str,
 ) -> List[PaperPosition]:
-    """Open paper positions in a token — used when the source sells (§65)."""
+    """Open positions mirroring ONE source wallet in a token (§65).
+
+    `source_wallet_address` is keyword-only and required on purpose. It
+    used to be absent, so a sell by any tracked wallet closed every
+    mirrored position in that token, including those copied from a
+    different source — silently marking another wallet's position closed
+    at this wallet's exit price. Making it required means no call site
+    can reintroduce the aggregate behaviour by omission; a caller that
+    genuinely wants token-wide exits has to say so.
+    """
     return list((await db.execute(
         select(PaperPosition).where(
             PaperPosition.user_id == user_id,
             PaperPosition.token_address == token_address,
+            PaperPosition.source_wallet_address == source_wallet_address,
             PaperPosition.is_open == True,
         )
     )).scalars().all())

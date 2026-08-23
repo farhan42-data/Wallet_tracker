@@ -48,18 +48,56 @@ class TestRiskEngine:
         assert any("stale" in v.lower() for v in result.vetoes)
 
     def test_position_too_large_rejected(self):
-        """Position > max_position_pct → REJECT."""
-        ctx = self._make_context(proposed_position_usd=30.0, total_equity_usd=1000.0)
-        # 30/1000 = 3% > default 2%
+        """Position > max_position_pct → REJECT.
+
+        Derived from the configured limit rather than hardcoded. The
+        earlier version asserted "30 USD of 1000 is 3%, above the 2%
+        default" — true only while the default was 2%, so retuning the
+        limits for a ~1 SOL book broke a test that was describing a
+        constant instead of the rule.
+        """
+        equity = 1000.0
+        base = self._make_context(total_equity_usd=equity)
+        over = equity * (base.max_position_pct / 100.0) * 1.5
+
+        ctx = self._make_context(
+            proposed_position_usd=over, total_equity_usd=equity
+        )
         result = self.engine.evaluate(ctx)
         assert result.approved is False
         assert any("position size" in v.lower() for v in result.vetoes)
 
-    def test_total_exposure_exceeded(self):
-        """Total exposure > max → REJECT."""
+    def test_position_at_the_limit_is_allowed(self):
+        """The boundary belongs to APPROVE, and sizing relies on it.
+
+        The sizer aims strictly below this ceiling; if the boundary
+        itself vetoed, a correctly-sized full-conviction position would
+        be rejected by the stage that is supposed to be a backstop.
+        """
+        equity = 1000.0
+        base = self._make_context(total_equity_usd=equity)
+        at_limit = equity * (base.max_position_pct / 100.0)
+
         ctx = self._make_context(
-            total_exposure_usd=240.0,  # Already at 24%
-            proposed_position_usd=20.0,  # Would take to 26% > 25%
+            proposed_position_usd=at_limit,
+            total_equity_usd=equity,
+            # Keep every other limit clear so only position size is tested.
+            total_exposure_usd=0.0,
+            liquidity_usd=at_limit * 1000,
+        )
+        result = self.engine.evaluate(ctx)
+        assert result.approved is True, result.vetoes
+
+    def test_total_exposure_exceeded(self):
+        """Total exposure > max → REJECT. Derived from the limit."""
+        equity = 1000.0
+        base = self._make_context(total_equity_usd=equity)
+        limit = equity * (base.max_total_exposure_pct / 100.0)
+
+        ctx = self._make_context(
+            total_equity_usd=equity,
+            total_exposure_usd=limit,          # already at the ceiling
+            proposed_position_usd=equity * 0.01,  # anything more breaches
         )
         result = self.engine.evaluate(ctx)
         assert result.approved is False
@@ -79,12 +117,73 @@ class TestRiskEngine:
         assert result.approved is False
         assert any("slippage" in v.lower() for v in result.vetoes)
 
-    def test_no_liquidity_rejected(self):
-        """No liquidity data → REJECT."""
+    def test_absent_liquidity_does_not_veto_but_is_never_silent(self):
+        """No depth data → size down elsewhere, but SAY so here.
+
+        This reverses the previous behaviour deliberately, and the
+        reversal is the point of the change.
+
+        `liquidity_usd` derives from `liquidity_proxy_sol`: the SOL
+        volume of prints WE have stored for the token in the preceding 30
+        minutes. For a token a source wallet has just discovered, that is
+        the source's own buy and nothing else. Vetoing on its absence
+        rejected the product's core case — reproduced across the range,
+        every source buy under 5 SOL was refused as illiquid.
+
+        The conservative response now lives in the sizer, which caps the
+        position and labels it UNKNOWN_NO_DEPTH_DATA. What must NOT
+        happen is this stage approving silently, leaving a reader to
+        assume depth was checked. So: no veto, but a recorded reason.
+        """
         ctx = self._make_context(liquidity_usd=None)
         result = self.engine.evaluate(ctx)
+
+        assert result.approved is True, result.vetoes
+        assert any(
+            "no depth data" in r.lower() for r in result.reasons
+        ), (
+            "Missing liquidity was approved without recording that it was "
+            "missing — the exact silent-pretence this policy forbids."
+        )
+
+    def test_position_large_relative_to_known_liquidity_is_vetoed(self):
+        """The veto now scales with our size, instead of a flat floor."""
+        base = self._make_context()
+        liquidity = 1000.0
+        too_big = liquidity * (base.max_liquidity_share_pct / 100.0) * 2
+
+        ctx = self._make_context(
+            liquidity_usd=liquidity,
+            proposed_position_usd=too_big,
+            total_equity_usd=too_big * 100,   # keep position-size limit clear
+        )
+        result = self.engine.evaluate(ctx)
         assert result.approved is False
-        assert any("liquidity" in v.lower() for v in result.vetoes)
+        assert any("observed liquidity" in v.lower() for v in result.vetoes)
+
+    def test_small_source_trade_is_no_longer_refused_as_illiquid(self):
+        """The regression that motivated the change, stated concretely.
+
+        A 0.5 SOL source buy at the configured reference rate produces
+        $100 of proxy liquidity. Under the flat $1,000 floor that was a
+        veto. It must not be one now: a small position against small
+        observed volume is a sizing question, not a refusal.
+        """
+        ctx = self._make_context(
+            liquidity_usd=100.0,          # 0.5 SOL at the reference rate
+            proposed_position_usd=1.0,    # 1% of observed volume
+            total_equity_usd=200.0,
+            total_exposure_usd=0.0,
+        )
+        result = self.engine.evaluate(ctx)
+        assert result.approved is True, result.vetoes
+
+    def test_zero_observed_liquidity_is_still_vetoed(self):
+        """Zero is a measurement, and it measures "nothing traded"."""
+        ctx = self._make_context(liquidity_usd=0.0)
+        result = self.engine.evaluate(ctx)
+        assert result.approved is False
+        assert any("zero" in v.lower() for v in result.vetoes)
 
     def test_zero_equity_rejected(self):
         """Zero portfolio equity → REJECT."""

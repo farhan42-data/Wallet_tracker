@@ -25,6 +25,9 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.services.decision.engine import DecisionEngine, SignalContext
 from app.services.risk.engine import RiskEngine, RiskContext
+from app.services.strategy.sizing import (
+    PositionSizer, SizingInputs, SizingOutcome, LIQ_UNKNOWN,
+)
 
 logger = get_logger(__name__)
 
@@ -63,6 +66,9 @@ class MarketSnapshot:
     price_sol: Optional[float] = None
     price_usd: Optional[float] = None
     liquidity_sol: Optional[float] = None
+    #: How many prints produced `liquidity_sol`. Decides whether the
+    #: volume is a depth signal or the source's own trade echoed back.
+    liquidity_prints: Optional[int] = None
     liquidity_usd: Optional[float] = None
     market_cap_usd: Optional[float] = None
     token_age_minutes: Optional[float] = None
@@ -75,6 +81,7 @@ class MarketSnapshot:
             "timestamp": self.timestamp.isoformat(),
             "price_sol": self.price_sol,
             "liquidity_sol": self.liquidity_sol,
+            "liquidity_prints": self.liquidity_prints,
             "market_cap_usd": self.market_cap_usd,
             "token_age_minutes": self.token_age_minutes,
             "dex": self.dex,
@@ -132,6 +139,14 @@ class StrategyDecision:
     insufficient_evidence: bool = False
     component_scores: Dict[str, Optional[float]] = field(default_factory=dict)
 
+    #: The full sizing ladder for this decision. Present even when the
+    #: outcome is SKIP, because "why was it not sized" is exactly the
+    #: question an audit asks.
+    sizing: Optional[SizingOutcome] = None
+    #: Whether depth data was real or absent. Persisted so no consumer
+    #: has to guess whether a liquidity figure meant anything.
+    liquidity_quality: str = LIQ_UNKNOWN
+
     strategy_version: str = STRATEGY_VERSION
     scoring_version: str = SCORING_VERSION
     risk_version: str = RISK_VERSION
@@ -150,6 +165,8 @@ class StrategyDecision:
             "risk_reasons": self.risk_reasons,
             "insufficient_evidence": self.insufficient_evidence,
             "component_scores": self.component_scores,
+            "liquidity_quality": self.liquidity_quality,
+            "sizing": self.sizing.as_dict() if self.sizing else None,
             "strategy_version": self.strategy_version,
             "scoring_version": self.scoring_version,
             "risk_version": self.risk_version,
@@ -163,11 +180,14 @@ class StrategyRuntime:
         self,
         decision_engine: Optional[DecisionEngine] = None,
         risk_engine: Optional[RiskEngine] = None,
-        base_position_pct: float = 2.0,
+        sizer: Optional[PositionSizer] = None,
     ):
         self.decision_engine = decision_engine or DecisionEngine()
         self.risk_engine = risk_engine or RiskEngine()
-        self.base_position_pct = base_position_pct
+        # Sizing is a separate stage with its own configuration, not a
+        # percentage constant on the runtime. `base_position_pct` used to
+        # live here and was the entire sizing policy.
+        self.sizer = sizer or PositionSizer()
 
     def evaluate(self, ctx: StrategyContext) -> StrategyDecision:
         """Score → grade → size → risk. Fails closed at every step."""
@@ -252,16 +272,29 @@ class StrategyRuntime:
             return d
 
         # ── Size against real available capital (§8) ────────────────
-        d.notional_sol = round(
-            ctx.portfolio.cash_sol
-            * (self.base_position_pct / 100.0)
-            * d.size_multiplier,
-            8,
-        )
-        if d.notional_sol <= 0:
+        #
+        # Delegated to the ONE sizer. This was a single multiplication of
+        # cash by a fixed percentage, which ignored the source trade size
+        # entirely, held nothing back for fees, and on a ~1 SOL account
+        # produced positions too small to be economic.
+        sizing = self.sizer.size(SizingInputs(
+            conviction_multiplier=d.size_multiplier,
+            equity_sol=ctx.portfolio.equity_sol,
+            cash_sol=ctx.portfolio.cash_sol,
+            total_exposure_sol=ctx.portfolio.total_exposure_sol,
+            token_exposure_sol=ctx.portfolio.token_exposure_sol,
+            source_value_sol=ctx.source_value_sol,
+            liquidity_sol=ctx.market.liquidity_sol,
+            liquidity_prints=ctx.market.liquidity_prints,
+        ))
+        d.sizing = sizing
+        d.notional_sol = sizing.approved_notional_sol
+        d.liquidity_quality = sizing.liquidity_quality
+        d.reasons.extend(sizing.reasons)
+
+        if sizing.rejected or d.notional_sol <= 0:
             d.action = ACTION_SKIP
             d.outcome = "SKIP"
-            d.reasons.append("No cash available to size a position.")
             return d
 
         # ── Risk engine (never bypassed, §64) ───────────────────────

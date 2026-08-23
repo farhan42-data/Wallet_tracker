@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
+from app.api.auth import require_execution_token
 from app.core.database import get_db
 from app.models.backtest import BacktestRun, BacktestTrade, BacktestMetrics
 from app.services.worker import jobs
@@ -40,7 +41,10 @@ class BacktestListResponse(BaseModel):
     total: int
 
 
-@router.post("", status_code=201)
+@router.post(
+    "", status_code=201,
+    dependencies=[Depends(require_execution_token)],
+)
 async def create_backtest(
     req: BacktestRequest,
     background: BackgroundTasks,

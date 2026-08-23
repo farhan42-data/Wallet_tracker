@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # module was first imported, so a test that swaps the engine gets
 # ignored and its writes land in the wrong database.
 import app.core.database as _database
-from app.core.logging import get_logger
+from app.core.logging import get_logger, safe_error
 from app.models.wallet import TrackedWallet, WalletStatus
 from app.models.backtest import BacktestRun
 from app.models.system import SystemEvent
@@ -123,12 +123,35 @@ async def run_wallet_pipeline_job(
                 select(TrackedWallet).where(TrackedWallet.id == wallet_id)
             )).scalar_one()
 
-            analysis = await analyze_wallet(db, wallet)
-            wallet.status = (
-                WalletStatus.MONITORING if analysis.trades_reconstructed
-                else WalletStatus.DISABLED
+            from app.models.system import SystemEvent
+            from app.services.wallets.status import (
+                analysis_note, status_after_ingestion,
             )
+
+            analysis = await analyze_wallet(db, wallet)
+            # ONE definition, shared with ingestion/worker.py.
+            wallet.status = status_after_ingestion(
+                analysis.trades_reconstructed
+            )
+            db.add(SystemEvent(
+                event_type="WALLET_INGESTION_COMPLETE",
+                severity="INFO",
+                source="wallet_jobs",
+                message=analysis_note(analysis.trades_reconstructed),
+                details={
+                    "wallet_address": wallet.address,
+                    "trades_reconstructed": analysis.trades_reconstructed,
+                    "status": wallet.status.value,
+                },
+            ))
             await db.commit()
+
+        # Same rule as the durable ingestion worker: nudge the reconciler
+        # after the commit, never inside the transaction. Latency hint
+        # only — the periodic pass is what guarantees convergence.
+        from app.services.runtime.reconciler import request_reconcile
+
+        request_reconcile()
 
         _running[key] = "COMPLETED"
         logger.info(
@@ -154,11 +177,12 @@ async def run_wallet_pipeline_job(
                 if w:
                     w.status = WalletStatus.ERROR
                 await _log(db, "WALLET_PIPELINE_FAILED",
-                           f"Pipeline failed: {e}", "CRITICAL", {"error": str(e)})
+                           f"Pipeline failed: {safe_error(e)}", "CRITICAL",
+                           {"error": safe_error(e)})
                 await db.commit()
         except Exception:
             pass
-        return {"status": "FAILED", "error": f"{type(e).__name__}: {e}"}
+        return {"status": "FAILED", "error": safe_error(e)}
 
 
 async def run_backtest_job(
@@ -237,4 +261,4 @@ async def run_backtest_job(
                 await db.commit()
         except Exception:
             pass
-        return {"status": "FAILED", "error": f"{type(e).__name__}: {e}"}
+        return {"status": "FAILED", "error": safe_error(e)}

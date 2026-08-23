@@ -64,7 +64,21 @@ on_signal() {
 trap release_lock EXIT
 trap on_signal INT TERM
 
-PYTHON="$BACKEND/venv/bin/python"
+# The interpreter under test.
+#
+# `venv312` first, because that is the runtime the Dockerfile deploys
+# (`python:3.12-slim`). The suite previously ran on `venv`, which was
+# 3.9.6 — so every passing run validated an interpreter that never
+# reaches production, with different wheels for numpy, pandas and scipy.
+#
+# `venv` remains as a fallback so an unmigrated checkout still runs.
+# Override with TEST_PYTHON to test a specific interpreter deliberately.
+PYTHON="${TEST_PYTHON:-}"
+if [ -z "$PYTHON" ]; then
+  for candidate in "$BACKEND/venv312/bin/python" "$BACKEND/venv/bin/python"; do
+    if [ -x "$candidate" ]; then PYTHON="$candidate"; break; fi
+  done
+fi
 [ -x "$PYTHON" ] || PYTHON="python3"
 # The lock helper uses only the standard library, so the system
 # interpreter is enough and the lock works even if the venv is missing.

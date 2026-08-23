@@ -8,11 +8,15 @@ from typing import Optional, List
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func
+from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import ProgrammingError
+
+from app.core.logging import get_logger
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
+from app.api.auth import require_execution_token
 from app.core.database import get_db
 from app.services.scope import SINGLE_TENANT_USER_ID
 from app.models.wallet import TrackedWallet, WalletProfile, WalletMetrics, WalletStatus
@@ -30,7 +34,34 @@ from app.services.wallets.status import (
     QUALIFYING_TIERS, WalletStates, derive_states,
 )
 
+logger = get_logger(__name__)
 router = APIRouter()
+
+# ── EVERY MUTATING ROUTE HERE REQUIRES THE EXECUTION TOKEN ──────────
+#
+# This file was left open when the gate was introduced, because the gate
+# was scoped to "execution and trading-mode routes" and a wallet
+# registry did not look like one. That was an oversight, not a decision.
+#
+# `DELETE /{wallet_id}?purge=true` is the reason it matters most.
+# Migration 0012 made the purge cascade, so it destroys trades, signals,
+# decisions, score snapshots AND the `event_observations` /
+# `processing_attempts` forensic history — irreversibly, for a wallet
+# whose data is the evidence base every execution decision was made
+# from. `POST /maintenance/non-evidence/remove?purge=true` does it in
+# bulk. Gating `POST /trading/pause` while leaving those two open put
+# the strongest control on the weakest action.
+#
+# The reads stay open, exactly as `api/auth.py` describes: the dashboard
+# polls them, they return no secrets, and they change nothing.
+#
+# Ingestion is gated for a second reason beyond destruction — it spends
+# money. Each run pulls history through Helius against a metered quota,
+# so an open endpoint is an open invoice.
+
+#: Matches the default of POST /{id}/ingest, so adding a wallet and
+#: triggering ingestion by hand behave identically.
+DEFAULT_INGEST_LIMIT = 1000
 
 # Hardcoded user ID until auth is wired up (first user bootstrap)
 # Tenant identity comes from the shared scope context, never a local
@@ -61,6 +92,19 @@ class WalletResponse(BaseModel):
     # The six independent states (§5).
     states: dict
     created_at: str
+    #: A DURABLE ingestion job exists that is owed work. Retained under
+    #: its original name because it is additive to existing clients, but
+    #: it now means something checkable rather than "a task object was
+    #: appended to an in-memory list" (P0-7).
+    ingestion_started: Optional[bool] = None
+    #: True only when THIS request created the job. False when an active
+    #: job already existed — the request was still honoured.
+    ingestion_job_created: Optional[bool] = None
+    #: CREATED / ALREADY_ACTIVE / NOT_ELIGIBLE.
+    ingestion_request: Optional[str] = None
+    #: Durable job state: NO_JOB / PENDING / PROCESSING / RETRYABLE /
+    #: COMPLETED / FAILED / POISONED / CANCELLED.
+    ingestion_state: Optional[str] = None
 
 
 class WalletDetailResponse(BaseModel):
@@ -86,8 +130,35 @@ class UpdateStatusRequest(BaseModel):
 # ── Helpers ─────────────────────────────────────────────────────────
 
 
+async def _live_transaction_counts(db: AsyncSession, wallet_ids) -> dict:
+    """CURRENT stored transaction count per wallet.
+
+    `tracked_wallets.total_transactions` is a COUNT(*) snapshot written
+    by historical ingestion and never updated afterwards. The live
+    pipeline inserts `wallet_transactions` rows without touching it, so
+    the dashboard's TXS column drifts further from reality with every
+    live event — one wallet displayed 525 against 774 stored rows,
+    because 525 was the count at the last ingestion.
+
+    ONE grouped aggregate for the whole page, never a COUNT per wallet:
+    the list endpoint renders every tracked wallet and polls on an
+    interval, so an N+1 here would be a query per row per poll.
+    """
+    if not wallet_ids:
+        return {}
+    from app.models.transaction import WalletTransaction
+
+    rows = (await db.execute(
+        select(WalletTransaction.wallet_id, func.count())
+        .where(WalletTransaction.wallet_id.in_(list(wallet_ids)))
+        .group_by(WalletTransaction.wallet_id)
+    )).all()
+    return {wid: n for wid, n in rows}
+
+
 def _wallet_to_response(
-    w: TrackedWallet, states: Optional[WalletStates] = None
+    w: TrackedWallet, states: Optional[WalletStates] = None,
+    live_transactions: Optional[int] = None,
 ) -> WalletResponse:
     """Map a TrackedWallet ORM object to the API response."""
     metrics = w.metrics
@@ -98,7 +169,10 @@ def _wallet_to_response(
         status=w.status.value if isinstance(w.status, WalletStatus) else w.status,
         is_active=w.is_active,
         history_ingested=w.history_ingested,
-        total_transactions=w.total_transactions,
+        total_transactions=(
+            live_transactions if live_transactions is not None
+            else w.total_transactions
+        ),
         # A metrics row exists from the moment a wallet is created, with
         # total_pnl_sol defaulting to 0.0. Reporting that as a P&L of zero
         # asserts a measurement that was never made, so metrics derived
@@ -145,10 +219,165 @@ def _live_subscriptions() -> tuple:
     return set(getattr(listener, "subscribed_wallets", []) or []), True
 
 
+async def _start_ingestion(db: AsyncSession, wallet, *, requested_by: str):
+    """THE single place ingestion work is requested (P0-7).
+
+    Creation, reactivation and POST /{id}/ingest all call this. Three
+    subtly different scheduling branches is exactly how the reactivation
+    defect survived a fix that claimed to cover it.
+
+    Durable and database-authoritative: a crash immediately after the
+    response leaves a PENDING row that any worker rediscovers. The
+    wallet's `status` is NOT used as proof that work exists.
+    """
+    from app.services.ingestion.queue import IngestionRequest, request_ingestion
+
+    if not settings.HELIUS_API_KEY:
+        # No provider capability. Say so durably rather than labelling
+        # the wallet INGESTING for work that cannot run.
+        wallet.status = WalletStatus.ERROR
+        wallet.last_ingestion_error = (
+            "HELIUS_API_KEY is not configured, so historical ingestion "
+            "cannot start."
+        )
+        return IngestionRequest(
+            outcome="NOT_ELIGIBLE",
+            reason=(
+                "Historical ingestion is unavailable: no blockchain data "
+                "provider is configured."
+            ),
+        )
+
+    try:
+        request = await request_ingestion(
+            db, wallet_id=wallet.id, wallet_address=wallet.address,
+            requested_by=requested_by, max_transactions=DEFAULT_INGEST_LIMIT,
+        )
+    except ProgrammingError as exc:
+        if not _is_missing_ingestion_jobs(exc):
+            raise
+        # The durable queue does not exist on this database. Say so
+        # truthfully rather than labelling the wallet INGESTING for work
+        # that cannot even be recorded, let alone run.
+        logger.warning(
+            "ingestion_jobs is absent; ingestion cannot be requested",
+            hint="apply migration 0013 to this database",
+        )
+        wallet.status = WalletStatus.ERROR
+        wallet.last_ingestion_error = (
+            "Durable ingestion is unavailable on this database "
+            "(migration 0013 has not been applied)."
+        )
+        from app.services.ingestion.queue import IngestionRequest
+
+        return IngestionRequest(
+            outcome="NOT_ELIGIBLE",
+            reason=(
+                "Historical ingestion is unavailable: the durable job "
+                "queue is not present on this database."
+            ),
+        )
+    if request.accepted:
+        wallet.status = WalletStatus.INGESTING
+        wallet.last_ingestion_error = None
+    return request
+
+
+def _apply_ingestion_outcome(response, request) -> None:
+    """Report what durably happened, not what was hoped for."""
+    response.ingestion_job_created = request.outcome == "CREATED"
+    response.ingestion_request = request.outcome
+    response.ingestion_state = request.state or "NO_JOB"
+    # Retained for the existing field name, now with a defensible
+    # meaning: a durable job exists that is owed work.
+    response.ingestion_started = request.accepted
+
+
+def _is_missing_ingestion_jobs(exc: Exception) -> bool:
+    """Is this specifically "the ingestion_jobs table does not exist"?
+
+    Narrow on purpose. A blanket `except ProgrammingError` here would
+    swallow genuine query defects — a typo, a renamed column — and turn
+    them into a silently empty result, which is exactly the class of
+    bug that hides for months.
+    """
+    text_ = str(exc)
+    return "ingestion_jobs" in text_ and (
+        "does not exist" in text_ or "UndefinedTable" in text_
+    )
+
+
+async def _durable_job_states(db: AsyncSession, wallet_ids) -> dict:
+    """Ingestion state per wallet, from the DURABLE job row.
+
+    This replaces `jobs.job_status(f"wallet:{id}")`, which read a
+    process-local dict: a restart made a PENDING job vanish from the API,
+    and two application instances disagreed because each had its own
+    `_running`. The database is the authority.
+
+    Mapped to the vocabulary `derive_states` already speaks, so the UI's
+    existing chips keep working: PENDING -> QUEUED, PROCESSING/RETRYABLE
+    -> RUNNING (a retry is still owed work).
+    """
+    if not wallet_ids:
+        return {}
+
+    # `ingestion_jobs` arrives in migration 0013. A deployment whose
+    # database predates it must still be able to LIST ITS WALLETS: the
+    # wallet list is the core product surface, and per-wallet ingestion
+    # job state is enrichment on top of it.
+    #
+    # This is not defensive padding — it is a reproduced outage. The
+    # runtime database was two revisions behind the repository, this
+    # query raised UndefinedTableError, `GET /api/wallets` returned 500,
+    # and the dashboard rendered "Cannot reach the backend" while the
+    # backend was in fact healthy and answering /api/health.
+    #
+    # The catch is deliberately NARROW — only "this relation does not
+    # exist". Any other ProgrammingError is a real defect and must still
+    # surface. Drift is reported by /api/health/detailed rather than
+    # silently absorbed.
+    try:
+        # SAVEPOINT, not just a try/except. PostgreSQL ABORTS the whole
+        # transaction on UndefinedTable, so catching the Python exception
+        # is not enough — every later statement in the same transaction
+        # then fails with InFailedSQLTransactionError. Reproduced: the
+        # list endpoint still 500'd, now on the transaction counts query
+        # that runs after this one.
+        async with db.begin_nested():
+            rows = (await db.execute(text("""
+                SELECT DISTINCT ON (wallet_id) wallet_id, state
+                  FROM ingestion_jobs
+                 WHERE wallet_id = ANY(:ids)
+                 ORDER BY wallet_id,
+                          (state IN ('PENDING','PROCESSING','RETRYABLE')) DESC,
+                          created_at DESC
+            """), {"ids": list(wallet_ids)})).mappings().all()
+    except ProgrammingError as exc:
+        if not _is_missing_ingestion_jobs(exc):
+            raise
+        logger.warning(
+            "ingestion_jobs is absent; wallet ingestion state degraded",
+            hint="apply migration 0013 to this database",
+        )
+        return {}
+
+    mapping = {
+        "PENDING": "QUEUED",
+        "PROCESSING": "RUNNING",
+        "RETRYABLE": "RUNNING",
+    }
+    return {
+        r["wallet_id"]: mapping.get(r["state"])
+        for r in rows if mapping.get(r["state"])
+    }
+
+
 async def _states_for(
     db: AsyncSession, wallets: List[TrackedWallet]
 ) -> dict:
     counts = await _settled_counts(db, [w.id for w in wallets])
+    job_states = await _durable_job_states(db, [w.id for w in wallets])
     subs, available = _live_subscriptions()
     return {
         w.id: derive_states(
@@ -156,7 +385,7 @@ async def _states_for(
             settled_trades=counts.get(w.id, 0) if w.history_ingested or w.total_transactions else None,
             subscribed_addresses=subs,
             listener_available=available,
-            job_status=jobs.job_status(f"wallet:{w.id}"),
+            job_status=job_states.get(w.id),
         )
         for w in wallets
     }
@@ -218,7 +447,11 @@ async def list_tracked_wallets(
         ]
 
     states = await _states_for(db, wallets)
-    responses = [_wallet_to_response(w, states.get(w.id)) for w in wallets]
+    live_counts = await _live_transaction_counts(db, [w.id for w in wallets])
+    responses = [
+        _wallet_to_response(w, states.get(w.id), live_counts.get(w.id))
+        for w in wallets
+    ]
 
     real = [r for r in responses if r.states.get("provenance") == REAL]
     qualified = [
@@ -247,9 +480,13 @@ async def list_tracked_wallets(
     )
 
 
-@router.post("", response_model=WalletResponse, status_code=201)
+@router.post(
+    "", response_model=WalletResponse, status_code=201,
+    dependencies=[Depends(require_execution_token)],
+)
 async def add_tracked_wallet(
     req: AddWalletRequest,
+    background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     """Add a new wallet to track.
@@ -277,11 +514,19 @@ async def add_tracked_wallet(
                 409, f"Wallet {address} is already being tracked"
             )
         existing.is_active = True
-        existing.status = WalletStatus.INGESTING
         existing.last_ingestion_error = None
         await db.flush()
+        # SAME authoritative path as creation and manual ingestion. This
+        # branch used to return here having set status=INGESTING and
+        # scheduled nothing, which is the defect P0-7 exists to remove.
+        request = await _start_ingestion(
+            db, existing, requested_by="WALLET_REACTIVATED"
+        )
+        await db.flush()
         states = await _states_for(db, [existing])
-        return _wallet_to_response(existing, states.get(existing.id))
+        response = _wallet_to_response(existing, states.get(existing.id))
+        _apply_ingestion_outcome(response, request)
+        return response
 
     # Ensure default user exists
     from app.models.user import User
@@ -317,8 +562,26 @@ async def add_tracked_wallet(
     db.add(metrics)
     await db.flush()
 
+    # ── Actually START ingestion (P0-7) ─────────────────────────────
+    #
+    # The wallet used to be created with status=INGESTING and nothing
+    # was ever enqueued, so it sat in INGESTING forever: the only
+    # `background.add_task` lived in the separate POST /{id}/ingest
+    # route, which the frontend never called. The status was a label for
+    # work that had not been scheduled.
+    #
+    # Status is now set from what actually happened. Without a provider
+    # key no ingestion can run, and saying INGESTING would be the same
+    # lie in a new place.
+    request = await _start_ingestion(
+        db, wallet, requested_by="WALLET_CREATED"
+    )
+    await db.flush()
+
     states = await _states_for(db, [wallet])
-    return _wallet_to_response(wallet, states.get(wallet.id))
+    response = _wallet_to_response(wallet, states.get(wallet.id))
+    _apply_ingestion_outcome(response, request)
+    return response
 
 
 @router.get("/{wallet_id}", response_model=WalletDetailResponse)
@@ -428,7 +691,10 @@ async def get_wallet_detail(
     )
 
 
-@router.post("/{wallet_id}/ingest")
+@router.post(
+    "/{wallet_id}/ingest",
+    dependencies=[Depends(require_execution_token)],
+)
 async def trigger_ingestion(
     wallet_id: str,
     background: BackgroundTasks,
@@ -462,17 +728,35 @@ async def trigger_ingestion(
     if not wallet:
         raise HTTPException(404, "Wallet not found")
 
-    if jobs.job_status(f"wallet:{wid}") == "RUNNING":
+    # Same authoritative service as creation and reactivation. The old
+    # `jobs.job_status()` check read a process-local dict, so it could
+    # not see a job owned by another process — the database decides now.
+    from app.services.ingestion.queue import request_ingestion
+
+    if not settings.HELIUS_API_KEY:
+        raise HTTPException(
+            503,
+            "HELIUS_API_KEY is not configured. Historical ingestion "
+            "requires a blockchain data provider.",
+        )
+
+    request = await request_ingestion(
+        db, wallet_id=wallet.id, wallet_address=wallet.address,
+        requested_by="MANUAL_REQUEST", max_transactions=max_transactions,
+    )
+    if request.outcome == "ALREADY_ACTIVE":
         return {
-            "message": "Pipeline already running for this wallet.",
+            "message": "Ingestion is already queued or running.",
             "wallet_id": str(wid),
             "status": "ALREADY_RUNNING",
+            "ingestion_state": request.state,
+            "job_id": request.job_id,
         }
+    if request.outcome == "NOT_ELIGIBLE":
+        raise HTTPException(409, request.reason or "Ingestion not eligible.")
 
     wallet.status = WalletStatus.INGESTING
     await db.flush()
-
-    background.add_task(jobs.run_wallet_pipeline_job, wid, max_transactions)
 
     return {
         "message": (
@@ -486,19 +770,70 @@ async def trigger_ingestion(
 
 
 @router.get("/{wallet_id}/job")
-async def get_wallet_job_status(wallet_id: str):
-    """In-process status of this wallet's pipeline job."""
+async def get_wallet_job_status(
+    wallet_id: str, db: AsyncSession = Depends(get_db)
+):
+    """DURABLE ingestion job state for this wallet.
+
+    Was `jobs.job_status(...) or "IDLE"` — a process-local dict, so a
+    restart reported IDLE for a job that was genuinely PENDING, and two
+    instances disagreed. `job_status` is retained in the payload for
+    existing clients and now carries the durable state.
+
+    `last_error` is written through `safe_error()` at its source, so it
+    is safe to surface; no raw provider exception reaches this response.
+    """
+    from app.services.ingestion.queue import latest_job_for_wallet
+
     try:
         wid = uuid.UUID(wallet_id)
     except ValueError:
         raise HTTPException(400, "Invalid wallet ID format")
+
+    try:
+        # Savepoint for the same reason as `_durable_job_states`.
+        async with db.begin_nested():
+            job = await latest_job_for_wallet(db, wid)
+    except ProgrammingError as exc:
+        if not _is_missing_ingestion_jobs(exc):
+            raise
+        return {
+            "wallet_id": str(wid),
+            "job_status": "UNAVAILABLE",
+            "ingestion_state": "UNAVAILABLE",
+            "job_id": None,
+            "detail": (
+                "Durable ingestion jobs are not available on this "
+                "database (migration 0013 has not been applied)."
+            ),
+        }
+    if job is None:
+        return {
+            "wallet_id": str(wid),
+            "job_status": "NO_JOB",
+            "ingestion_state": "NO_JOB",
+            "job_id": None,
+        }
     return {
         "wallet_id": str(wid),
-        "job_status": jobs.job_status(f"wallet:{wid}") or "IDLE",
+        "job_status": job["state"],
+        "ingestion_state": job["state"],
+        "job_id": str(job["id"]),
+        "attempts": job["attempts"],
+        "max_attempts": job["max_attempts"],
+        "next_attempt_at": (
+            job["next_attempt_at"].isoformat()
+            if job["next_attempt_at"] else None
+        ),
+        "terminal_reason": job["terminal_reason"],
+        "last_error": job["last_error"],
     }
 
 
-@router.patch("/{wallet_id}/status")
+@router.patch(
+    "/{wallet_id}/status",
+    dependencies=[Depends(require_execution_token)],
+)
 async def update_wallet_status(
     wallet_id: str,
     req: UpdateStatusRequest,
@@ -569,7 +904,10 @@ async def _load_wallet(db: AsyncSession, wallet_id: str) -> TrackedWallet:
     return wallet
 
 
-@router.delete("/{wallet_id}")
+@router.delete(
+    "/{wallet_id}",
+    dependencies=[Depends(require_execution_token)],
+)
 async def remove_wallet(
     wallet_id: str,
     purge: bool = Query(
@@ -681,7 +1019,10 @@ async def list_orphaned_wallets(db: AsyncSession = Depends(get_db)):
     }
 
 
-@router.delete("/maintenance/orphans/{wallet_id}")
+@router.delete(
+    "/maintenance/orphans/{wallet_id}",
+    dependencies=[Depends(require_execution_token)],
+)
 async def remove_orphan(
     wallet_id: str,
     purge: bool = Query(False),
@@ -710,7 +1051,10 @@ async def remove_orphan(
     return result.as_dict()
 
 
-@router.post("/maintenance/non-evidence/remove")
+@router.post(
+    "/maintenance/non-evidence/remove",
+    dependencies=[Depends(require_execution_token)],
+)
 async def remove_non_evidence_wallets(
     purge: bool = Query(False, description="Also delete their data"),
     db: AsyncSession = Depends(get_db),

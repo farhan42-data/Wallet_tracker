@@ -294,7 +294,7 @@ class TestStageSemantics:
 class TestFailurePathCoverage:
     @pytest.mark.parametrize("outcome", [
         "persisted", "duplicate", "skipped", "no_signal", "decision",
-        "risk_rejected", "no_trade", "paper_filled", "paper_rejected",
+        "risk_rejected", "no_trade", "no_execution", "paper_filled", "paper_rejected",
         "rejected", "error",
     ])
     def test_trace_is_finishable_for_every_outcome(self, outcome):

@@ -215,12 +215,34 @@ class TokenPriceSeries:
         strictly backward-looking: only prints at or before `when` count,
         so appending later trades cannot change the value.
         """
+        vol, _ = self.liquidity_evidence(when, window_minutes)
+        return vol
+
+    def liquidity_evidence(
+        self, when: datetime, window_minutes: int = 30
+    ) -> "tuple[Optional[float], int]":
+        """The volume proxy AND how many prints produced it.
+
+        The count is not a detail — it decides whether the number means
+        anything at all.
+
+        A proxy built from ONE print is not a depth signal. When a source
+        wallet buys a token we have never seen, the only stored print for
+        that token is the buy we are reacting to, so the "liquidity" is
+        just the source's own trade size wearing a different name. Sizing
+        against a fixed share of it silently caps every copy at a
+        fraction of the source's trade, which is the flat-$1000-floor bug
+        in a new costume: same self-referential input, same class of
+        wrong answer.
+
+        Callers use the count to decide whether they have evidence. This
+        function does not decide for them, because "how many prints are
+        enough" is a policy question and policy lives in the sizer.
+        """
         lo = when - timedelta(minutes=window_minutes)
-        vol = sum(
-            p.volume_sol for p in self.points
-            if lo <= p.timestamp <= when
-        )
-        return vol or None
+        window = [p for p in self.points if lo <= p.timestamp <= when]
+        vol = sum(p.volume_sol for p in window)
+        return (vol or None, len(window))
 
 
 async def build_price_series(

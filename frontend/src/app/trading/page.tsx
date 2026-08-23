@@ -17,6 +17,7 @@ import {
   getRecentDecisions,
 } from "@/lib/api";
 import { cn, modeEmoji } from "@/lib/utils";
+import { LIVE_MS, STEADY_MS } from "@/lib/swr";
 
 const MODES = ["OFF", "PAPER", "SHADOW", "LIVE"] as const;
 
@@ -27,19 +28,19 @@ export default function TradingPage() {
     isLoading,
     mutate,
   } = useSWR<TradingState>("trading-state", getTradingState, {
-    refreshInterval: 5000,
+    refreshInterval: LIVE_MS,
   });
 
   const { data: positions, mutate: mutatePositions } = useSWR(
     "open-positions",
     getOpenPositions,
-    { refreshInterval: 10000 }
+    { refreshInterval: STEADY_MS }
   );
 
   const { data: decisions } = useSWR<{ decisions: DecisionRow[] }>(
     "recent-decisions",
     () => getRecentDecisions(20),
-    { refreshInterval: 10000 }
+    { refreshInterval: STEADY_MS }
   );
 
   const [busy, setBusy] = useState<string | null>(null);

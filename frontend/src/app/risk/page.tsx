@@ -15,6 +15,7 @@
 import useSWR from "swr";
 import { getRiskOverview } from "@/lib/api";
 import { formatPct } from "@/lib/utils";
+import { STEADY_MS } from "@/lib/swr";
 
 function Metric({
   label,
@@ -51,7 +52,7 @@ function Metric({
 
 export default function RiskPage() {
   const { data, error, isLoading } = useSWR("risk-overview", getRiskOverview, {
-    refreshInterval: 15000,
+    refreshInterval: STEADY_MS,
   });
 
   const available = Boolean(data?.exposure_available);

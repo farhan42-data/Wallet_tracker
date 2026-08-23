@@ -1,0 +1,33 @@
+# What must never enter the frontend image.
+#
+# The builder stage does `COPY . .` AFTER `COPY --from=deps node_modules`.
+# Without this file the host's own `node_modules` is copied straight over
+# the ones `npm ci` just installed in the image — replacing a linux
+# dependency tree with a macOS one, including native binaries that
+# cannot run. The build either fails confusingly or produces an image
+# that dies at startup.
+#
+# `.next` is excluded for the same reason: a stale local build directory
+# copied into the builder can be picked up instead of the one produced
+# inside the image.
+
+node_modules/
+.next/
+out/
+
+# ── Secrets ─────────────────────────────────────────────────────────
+#
+# EXECUTION_API_TOKEN is read by the /api proxy route at RUN time from
+# the environment. It must never be baked into a layer.
+.env
+.env.*
+!.env.example
+
+# ── VCS, editors, logs ──────────────────────────────────────────────
+.git/
+.gitignore
+.DS_Store
+.vscode/
+.idea/
+npm-debug.log*
+*.tsbuildinfo

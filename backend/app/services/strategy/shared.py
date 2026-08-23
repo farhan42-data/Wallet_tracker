@@ -55,6 +55,7 @@ def build_context(
     source_quantity: Optional[float] = None,
     source_value_sol: Optional[float] = None,
     liquidity_sol: Optional[float] = None,
+    liquidity_prints: Optional[int] = None,
     price_quality: str = "EXACT",
     cash_sol: float = 0.0,
     equity_sol: float = 0.0,
@@ -84,6 +85,7 @@ def build_context(
             timestamp=timestamp,
             price_sol=executable_price_sol,
             liquidity_sol=liquidity_sol,
+            liquidity_prints=liquidity_prints,
             price_quality=price_quality,
         ),
         portfolio=PortfolioState(

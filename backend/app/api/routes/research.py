@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import require_execution_token
 from app.core.database import get_db
 from app.models.wallet import ResearchExperiment
 from app.services.research.cohort import freeze_cohort
@@ -81,7 +82,10 @@ async def preview_cohort(
     return cohort.as_dict()
 
 
-@router.post("/run")
+@router.post(
+    "/run",
+    dependencies=[Depends(require_execution_token)],
+)
 async def create_research(
     req: ResearchRequest,
     db: AsyncSession = Depends(get_db),

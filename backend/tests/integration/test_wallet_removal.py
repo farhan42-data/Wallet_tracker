@@ -198,7 +198,23 @@ class TestRemoveFromTracking:
         finally:
             await _cleanup(wid)
 
-    async def test_non_monitored_wallet_skips_unsubscribe(self, ns):
+    async def test_non_monitored_wallet_does_not_unsubscribe(self, ns):
+        """No live subscription to drop — but the REASON is now precise.
+
+        This asserted `NOT_APPLICABLE`, derived from the database status
+        being DISABLED. Since the Milestone 6 correction the database
+        status is no longer the authority for whether a runtime
+        subscription exists: the listener is. With no listener in this
+        test process the honest answer is LISTENER_UNAVAILABLE — "no
+        subscription CAN exist" — which is a different fact from "the
+        listener is up and does not hold this address"
+        (`NOT_APPLICABLE`). Both mean nothing was unsubscribed; only one
+        of them was ever true here.
+
+        The divergence case the old assertion could not express —
+        database says DISABLED while the listener still holds the
+        address — is covered in test_wallet_lifecycle_integrity.py.
+        """
         async with db_module.async_session_factory() as db:
             wallet = await _make_wallet(db, ns.user_id, status=WalletStatus.DISABLED)
             wid = wallet.id
@@ -210,7 +226,9 @@ class TestRemoveFromTracking:
                 result = await remove_from_tracking(db, w)
                 await db.commit()
             steps = {s["step"]: s["status"] for s in result.steps}
-            assert steps["unsubscribe"] == "NOT_APPLICABLE"
+            assert steps["unsubscribe"] in (
+                "LISTENER_UNAVAILABLE", "NOT_APPLICABLE"
+            ), steps
             assert result.ok
         finally:
             await _cleanup(wid)

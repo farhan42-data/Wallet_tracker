@@ -3,6 +3,8 @@
 import { useState } from "react";
 import useSWR from "swr";
 import { ApiError, DetailedHealth, getDetailedHealth } from "@/lib/api";
+import { ExecutionWalletPanel } from "@/components/execution/ExecutionWalletPanel";
+import { STEADY_MS } from "@/lib/swr";
 
 export default function SettingsPage() {
   const [copyMode, setCopyMode] = useState("ai_filtered");
@@ -21,37 +23,8 @@ export default function SettingsPage() {
         </p>
       </div>
 
-      {/* Wallet Connection (§85) */}
-      <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-6">
-        <h3 className="text-sm font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          Execution Wallet
-        </h3>
-        <div className="mt-4">
-          <button
-            disabled
-            title="Execution is disabled — no secure signer is configured"
-            className="cursor-not-allowed rounded-lg bg-[var(--accent-purple)] px-4 py-2 text-sm font-medium text-white opacity-40"
-          >
-            Connect Phantom Wallet
-          </button>
-          <div className="mt-3 rounded-lg border border-[var(--accent-yellow)]/40 bg-[var(--accent-yellow)]/5 p-3">
-            <p className="text-xs font-medium text-[var(--accent-yellow)]">
-              Unavailable — execution is not enabled
-            </p>
-            <p className="mt-1 text-xs text-[var(--text-muted)]">
-              Connecting a wallet is only useful once LIVE execution exists.
-              LIVE is intentionally blocked until a secure signing architecture
-              is reviewed (§109) and paper/shadow validation is complete. This
-              button is disabled rather than hidden so the reason is visible.
-            </p>
-          </div>
-          <p className="mt-2 text-xs text-[var(--text-muted)]">
-            Your execution wallet would be used for live trading only. Tracked
-            wallets are separate public observation targets — never confuse the
-            two (§85).
-          </p>
-        </div>
-      </div>
+      {/* Execution wallets — Phantom identity + delegated signer */}
+      <ExecutionWalletPanel />
 
       {/* Strategy Configuration (§79) */}
       <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)] p-6">
@@ -167,9 +140,25 @@ const HEALTH_LABELS: Record<string, string> = {
   redis: "Redis",
   blockchain_rpc: "Blockchain RPC",
   websocket_listener: "WebSocket Listener",
+  // The inbox worker is a real component: with the receiver decoupled,
+  // a stopped worker means events are durably accepted and then never
+  // processed. The panel already renders every key the API returns, so
+  // only the label was missing.
+  inbox_worker: "Inbox Worker",
+  ingestion_worker: "Ingestion Worker",
+  // A stopped reconciler is why a wallet can read MONITORING while
+  // nothing is actually subscribed to it.
+  monitoring_reconciler: "Monitoring Reconciler",
   decision_engine: "Decision Engine",
   risk_engine: "Risk Engine",
   execution: "Execution Service",
+  // Live execution runs out of band: a real swap is network work
+  // that must not happen inside the pipeline transaction. A stopped
+  // worker means approved LIVE trades are queued and never sent.
+  execution_worker: "Execution Worker",
+  // Without it, open positions report an UNKNOWN mark forever and
+  // unrealised P&L is unavailable rather than merely stale.
+  portfolio_marker: "Portfolio Marker",
 };
 
 function dotColor(status: string): string {
@@ -177,6 +166,15 @@ function dotColor(status: string): string {
   if (status === "configured") return "var(--accent-blue)";
   if (status === "unreachable" || status === "unavailable")
     return "var(--accent-red)";
+  if (status === "RUNNING") return "var(--accent-green)";
+  // Running correctly and deliberately unable to act. Not a fault:
+  // this is the intended state wherever live execution is off.
+  if (status === "IDLE_NOT_PERMITTED") return "var(--accent-blue)";
+  // NOT_STARTED / STOPPED / DEGRADED must never read as healthy: a
+  // stopped worker is a silently filling inbox.
+  if (status === "DEGRADED") return "var(--accent-red)";
+  if (status === "NOT_STARTED" || status === "STOPPED")
+    return "var(--accent-yellow)";
   if (status === "stopped" || status === "disabled")
     return "var(--accent-yellow)";
   return "var(--text-muted)";
@@ -186,7 +184,7 @@ function SystemHealthPanel() {
   const { data, error, isLoading } = useSWR<DetailedHealth>(
     "detailed-health",
     getDetailedHealth,
-    { refreshInterval: 15000 }
+    { refreshInterval: STEADY_MS }
   );
 
   return (

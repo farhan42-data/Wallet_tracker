@@ -10,6 +10,7 @@ from enum import Enum as PyEnum
 
 from sqlalchemy import (
     String, Float, Integer, BigInteger, Text, DateTime, Enum, ForeignKey, Index,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -54,7 +55,12 @@ class WalletTransaction(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     wallet_address: Mapped[str] = mapped_column(String(64), nullable=False)
 
     # Blockchain identity
-    signature: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    # NOT globally unique. One chain transaction can involve several
+    # tracked wallets — routine on pump.fun — and a global UNIQUE meant the
+    # second wallet's observation was rejected as a duplicate, silently
+    # destroying its attribution. Identity is the OBSERVATION:
+    # (wallet_id, signature). See ix_wallet_tx_wallet_signature below.
+    signature: Mapped[str] = mapped_column(String(128), nullable=False)
     slot: Mapped[int] = mapped_column(BigInteger, nullable=False)
     block_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     instruction_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -91,7 +97,14 @@ class WalletTransaction(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     raw_data: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
 
     __table_args__ = (
+        # The observation identity, and the ON CONFLICT target for every
+        # writer of this table.
+        UniqueConstraint(
+            "wallet_id", "signature", name="uq_wallet_tx_wallet_signature",
+        ),
         Index("ix_wallet_tx_wallet_time", "wallet_id", "block_time"),
+        # Still indexed on its own: "which wallets were in this
+        # transaction?" is now a real question with more than one answer.
         Index("ix_wallet_tx_signature", "signature"),
         Index("ix_wallet_tx_wallet_type", "wallet_id", "transaction_type"),
         Index("ix_wallet_tx_token_out", "token_out_address", "block_time"),

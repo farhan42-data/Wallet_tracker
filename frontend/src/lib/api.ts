@@ -6,14 +6,66 @@
  * never silently fall back to fabricated data (spec §93, §114).
  */
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+/**
+ * Where the browser sends API calls: THIS origin, never the backend.
+ *
+ * Requests go to `/api/...` on the Next server, which proxies them to
+ * the backend in `src/app/api/[...path]/route.ts` and attaches the
+ * `EXECUTION_API_TOKEN` bearer credential on the way.
+ *
+ * IT MUST STAY EMPTY. The backend guards every route that can move
+ * money or mint a signing key behind that token, and the token cannot
+ * be sent from here: Next inlines every `NEXT_PUBLIC_*` value into the
+ * JavaScript bundle at build time, so a token placed in one is readable
+ * by anyone who loads the page. Pointing this at the backend directly
+ * would restore the defect this replaced — the dashboard calling
+ * guarded endpoints with no credential and getting 401 on every write,
+ * including the trading-mode switch.
+ *
+ * The backend origin is now configured SERVER-side as `BACKEND_ORIGIN`
+ * (see `frontend/.env.example`), which also means the API no longer
+ * needs to be reachable from the browser at all.
+ */
+export const API_BASE = "";
+
+/** Human-readable target for error messages, where "" reads badly. */
+const API_LABEL = "the dashboard's /api proxy";
+
+/**
+ * How a request failed. The distinction is the point: before this, every
+ * network-level rejection — a stopped backend, a CORS refusal, a DNS
+ * failure — produced the identical message "Cannot reach the backend",
+ * so a backend that was running, healthy, and returning HTTP 500 was
+ * reported to the user as a stopped process.
+ */
+export type ApiFailureKind =
+  | "NETWORK" // nothing answered: wrong port, process down, DNS
+  // Retained for the dashboard's diagnostics table, but no longer
+  // reachable: every call is same-origin through the /api proxy, and a
+  // same-origin request cannot fail the CORS access check.
+  | "BLOCKED"
+  | "HTTP" // the backend answered with 4xx/5xx
+  | "PARSE"; // answered, but the body was not the JSON we expect
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  kind: ApiFailureKind;
+  /** Set when the backend identified itself as the error's source. */
+  backendReached: boolean;
+  url: string;
+
+  constructor(
+    message: string,
+    status: number,
+    kind: ApiFailureKind = "HTTP",
+    opts?: { backendReached?: boolean; url?: string }
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.kind = kind;
+    this.backendReached = opts?.backendReached ?? status > 0;
+    this.url = opts?.url ?? "";
   }
 }
 
@@ -27,18 +79,56 @@ async function fetchAPI<T>(path: string, options?: RequestInit): Promise<T> {
       headers: { "Content-Type": "application/json", ...options?.headers },
     });
   } catch {
+    // A bare TypeError: the browser would not give us a response.
+    //
+    // This used to need a `no-cors` probe to tell a CORS refusal from an
+    // unreachable host, because both surface as an identical TypeError.
+    // That ambiguity is gone: every call is now same-origin to this
+    // Next server's own /api proxy, and a same-origin request cannot
+    // fail the CORS access check. So the only remaining cause is that
+    // the page's own server is not answering.
+    //
+    // A backend that is down no longer lands here at all — the proxy
+    // answers 502 with a `detail`, which falls through to the HTTP
+    // branch below and says so precisely.
     throw new ApiError(
-      `Cannot reach the backend at ${API_BASE}. Is it running?`,
-      0
+      `No response from ${API_LABEL} at ${window.location.origin}. The ` +
+        `dashboard server itself is not answering — if it is still ` +
+        `starting, retry in a moment.`,
+      0,
+      "NETWORK",
+      { backendReached: false, url }
     );
   }
 
   if (!res.ok) {
-    const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new ApiError(body.detail || `API error ${res.status}`, res.status);
+    // The backend answered. Whatever is wrong, it is not reachability,
+    // and the message must not suggest otherwise.
+    const body = await res.json().catch(() => null);
+    const detail =
+      (body && (body.detail as string)) ||
+      `${res.status} ${res.statusText || "error"}`;
+    throw new ApiError(
+      `Backend returned HTTP ${res.status}: ${detail}`,
+      res.status,
+      "HTTP",
+      {
+        backendReached: true,
+        url,
+      }
+    );
   }
 
-  return res.json();
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError(
+      `Backend returned HTTP ${res.status} but the body was not valid JSON.`,
+      res.status,
+      "PARSE",
+      { backendReached: true, url }
+    );
+  }
 }
 
 /** SWR fetcher. */
@@ -471,6 +561,23 @@ export interface ActivityEvent {
   risk_verdict: string | null;
   risk_reasons: string[] | null;
   risk_event_id: string | null;
+  /**
+   * WHY the copy was the size it was — present on SKIPs too, which is
+   * the point: it separates "this wallet did not earn exposure" from
+   * "we could not fund it". null means the decision predates the sizing
+   * record or evaluation stopped before sizing ran — never that the
+   * size was zero.
+   */
+  sizing: {
+    source_value_sol: number | null;
+    available_capital_sol: number | null;
+    requested_notional_sol: number | null;
+    approved_notional_sol: number | null;
+    binding_constraint: string | null;
+    method: string | null;
+    liquidity_quality: string | null;
+    detail: Record<string, unknown> | null;
+  } | null;
   trade_intent: { id: string; state: string; amount_sol: number | null } | null;
   paper_execution: {
     order_id: string;
@@ -492,6 +599,33 @@ export interface ActivityEvent {
     exit_reason: string | null;
     unrealized_pnl_sol: number | null;
     mark_quality: string;
+  } | null;
+  /**
+   * MY REAL TRADE. Deliberately a separate field from
+   * `paper_execution`: one spent simulated money and one spent real
+   * money, and a UI that showed a single field for both would make
+   * confusing them inevitable.
+   */
+  live_execution: {
+    position_id: string;
+    is_open: boolean;
+    state: string;
+    entry_signature: string | null;
+    exit_signature: string | null;
+    quantity: number | null;
+    entry_price_sol: number | null;
+    notional_sol: number | null;
+    fees_sol: number | null;
+    realized_pnl_sol: number | null;
+    /** UNKNOWN, never 0, when there is no reliable mark. */
+    unrealized_pnl_sol: number | null;
+    mark_price_sol: number | null;
+    mark_quality: string;
+    return_pct: number | null;
+    exit_reason: string | null;
+    network: string | null;
+    route: string | null;
+    error: string | null;
   } | null;
   detection_latency_ms: number | null;
   decision_latency_ms: number | null;
@@ -747,3 +881,170 @@ export const getResearchPopulation = () =>
     summary: Record<string, any>;
     note: string;
   }>("/api/research/population");
+
+// ── Execution wallet (Phantom identity + delegated signer) ──────────
+//
+// Three separate facts, kept separate all the way to the UI:
+//
+//   identity   a Phantom wallet, proven by signature. Funds the signer.
+//              CANNOT sign a trade — Solana has no standing spend
+//              approval, so a browser wallet cannot authorise a swap
+//              while the user is away.
+//   signer     a backend-held keypair. The only thing that can trade
+//              unattended, and it holds only what the user sends it.
+//   network    whether real execution is permitted here at all.
+//
+// Collapsing these into one "connected" boolean is what would let the UI
+// imply the system can trade from Phantom directly. It cannot.
+
+export interface ExecutionWalletRow {
+  id: string;
+  address: string;
+  label: string | null;
+  kind: "PHANTOM_IDENTITY" | "DELEGATED_SIGNER";
+  network: string;
+  is_active: boolean;
+  can_sign: boolean;
+  verified_at: string | null;
+  last_balance_lamports: number | null;
+  last_balance_sol: number | null;
+  last_balance_at: string | null;
+  last_balance_error: string | null;
+  created_at: string | null;
+}
+
+export interface NetworkStatus {
+  network: string;
+  is_mainnet: boolean;
+  execution_permitted: boolean;
+  blocking_reasons: string[];
+  rpc_url_host: string;
+  explorer_base: string;
+  mainnet_allowed_by_config: boolean;
+  note: string;
+}
+
+export interface ExecutionWalletState {
+  wallets: ExecutionWalletRow[];
+  identity: ExecutionWalletRow | null;
+  signer: ExecutionWalletRow | null;
+  network: NetworkStatus;
+  key_vault_configured: boolean;
+  note: string;
+}
+
+export interface BalanceRow {
+  id: string;
+  address: string;
+  kind: string;
+  network: string;
+  lamports: number | null;
+  sol: number | null;
+  /** false means the chain could not be reached and `sol` is the last
+   *  known value, not the current one. Never ignore this. */
+  fresh: boolean;
+  as_of: string | null;
+  error: string | null;
+}
+
+export interface BalanceResponse {
+  balances: BalanceRow[];
+  checked_at: string;
+  note: string;
+}
+
+export function getExecutionWallets(): Promise<ExecutionWalletState> {
+  return fetchAPI<ExecutionWalletState>("/api/execution-wallet");
+}
+
+export function getExecutionBalances(): Promise<BalanceResponse> {
+  return fetchAPI<BalanceResponse>("/api/execution-wallet/balance");
+}
+
+/**
+ * Step 1 of connecting Phantom: ask the backend for a nonce.
+ *
+ * The MESSAGE comes back from the server and is signed verbatim. The
+ * client must not build it: two constructions of the same message is how
+ * verification silently starts passing against something other than the
+ * challenge it was meant to prove.
+ */
+export function beginConnect(
+  address: string
+): Promise<{ address: string; nonce: string; message: string; expires_in_seconds: number }> {
+  return fetchAPI("/api/execution-wallet/connect/begin", {
+    method: "POST",
+    body: JSON.stringify({ address }),
+  });
+}
+
+export function completeConnect(
+  address: string,
+  signature: string
+): Promise<{ wallet: ExecutionWalletRow; connected: boolean }> {
+  return fetchAPI("/api/execution-wallet/connect/complete", {
+    method: "POST",
+    body: JSON.stringify({ address, signature }),
+  });
+}
+
+export function createSigner(
+  label?: string
+): Promise<{
+  wallet: ExecutionWalletRow;
+  funding_instructions: string;
+  network: NetworkStatus;
+}> {
+  return fetchAPI("/api/execution-wallet/signer", {
+    method: "POST",
+    body: JSON.stringify({ label: label ?? null }),
+  });
+}
+
+export function deactivateExecutionWallet(
+  id: string
+): Promise<{ wallet: ExecutionWalletRow; note: string }> {
+  return fetchAPI(`/api/execution-wallet/${id}/deactivate`, { method: "POST" });
+}
+
+// ── Copy-trading P&L ────────────────────────────────────────────────
+
+export interface LedgerPnL {
+  ledger: "PAPER" | "LIVE";
+  open_positions: number;
+  closed_positions: number;
+  invested_sol: number;
+  realized_pnl_sol: number;
+  /** null means open positions exist that could not be priced. NOT zero. */
+  unrealized_pnl_sol: number | null;
+  marked_positions: number;
+  unmarked_positions: number;
+  marked_value_sol: number | null;
+  total_pnl_sol: number | null;
+  wins: number;
+  losses: number;
+  win_rate: number | null;
+  best_trade_sol: number | null;
+  worst_trade_sol: number | null;
+  notes: string[];
+}
+
+export interface ExecutionCounts {
+  attempted: number;
+  confirmed: number;
+  failed: number;
+  /** Broadcast, outcome never established. NOT a failure. */
+  unknown: number;
+  refused: number;
+}
+
+export interface CopyTradingPnL {
+  paper: LedgerPnL;
+  live: LedgerPnL;
+  executions: ExecutionCounts;
+  combined: {
+    paper_total_pnl_sol: number | null;
+    live_total_pnl_sol: number | null;
+    note: string;
+  };
+}

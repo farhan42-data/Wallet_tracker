@@ -52,7 +52,18 @@ EXPECTED_COLUMNS = {
     "backtest_runs": ["initial_capital_sol"],
     "paper_orders": ["correlation_id"],
     "paper_positions": ["correlation_id"],
-    "decisions": ["correlation_id"],
+    # 0014 adds the sizing record. Listed here for the same reason
+    # every other entry is: this dict is the model/migration divergence
+    # guard, and a column that exists only because create_all made it
+    # would otherwise pass unnoticed until the migration ran somewhere
+    # create_all had not.
+    "decisions": [
+        "correlation_id",
+        "source_value_sol", "available_capital_sol",
+        "requested_notional_sol", "approved_notional_sol",
+        "binding_constraint", "sizing_method", "liquidity_quality",
+        "sizing_detail",
+    ],
     "risk_events": ["correlation_id"],
     "trade_intents": ["correlation_id"],
     "signals": ["correlation_id"],
@@ -65,7 +76,7 @@ EXPECTED_COLUMNS = {
 #: Indexes created by migrations rather than by the models. These are the
 #: ones a stamp would silently skip.
 EXPECTED_INDEXES = {
-    "decisions": ["ix_decisions_wallet_id"],
+    "decisions": ["ix_decisions_wallet_id", "ix_decisions_binding_constraint"],
 }
 
 

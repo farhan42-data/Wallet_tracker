@@ -7,8 +7,11 @@ dist/
 build/
 .eggs/
 *.egg
+# Every virtualenv, whatever it is called. `venv/` alone missed
+# `venv312/` — a 400MB, 13,278-file Python 3.12 environment sitting
+# untracked next to it, one `git add -A` away from the history.
 .venv/
-venv/
+venv*/
 env/
 
 # Node
@@ -85,3 +88,13 @@ frontend/tsconfig.tsbuildinfo
 # machine-specific build artefacts.
 __MACOSX/
 .DS_Store
+
+# Database dumps
+#
+# Logical backups taken before schema migrations. These contain real
+# production rows — wallet addresses, transactions, decisions — and must
+# never be committed. Same reasoning as the .env* rule above: what
+# cannot ship also cannot be committed.
+backups/
+*.sql.gz
+*.dump

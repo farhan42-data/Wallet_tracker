@@ -17,6 +17,8 @@ from typing import Optional, Tuple
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sqlalchemy.exc import IntegrityError
+
 from app.core.logging import get_logger
 from app.models.decision import Signal
 from app.models.wallet import TrackedWallet
@@ -25,9 +27,24 @@ from app.services.blockchain.helius_provider import SOL_MINT
 logger = get_logger(__name__)
 
 
-def signal_idempotency_key(signature: str, side: str) -> str:
-    """One signal per (transaction, side) — the §46 identity."""
-    return f"signal:{side}:{signature}"
+async def _signal_by_key(db: AsyncSession, key: str) -> Optional[Signal]:
+    return (await db.execute(
+        select(Signal).where(Signal.idempotency_key == key)
+    )).scalar_one_or_none()
+
+
+def signal_idempotency_key(
+    signature: str, side: str, wallet_address: str
+) -> str:
+    """One signal per (wallet, transaction, side) — the §46 identity.
+
+    The wallet is part of the identity because one chain transaction can
+    involve several tracked wallets. Without it, the second wallet's
+    signal collided with the first wallet's key and was returned as
+    "already exists" — the same attribution loss as the global UNIQUE on
+    `wallet_transactions.signature`, one layer down.
+    """
+    return f"signal:{wallet_address}:{side}:{signature}"
 
 
 def derive_price_sol(parsed) -> Optional[float]:
@@ -54,11 +71,11 @@ async def create_signal(
     correlation_id: Optional[str] = None,
 ) -> Tuple[Optional[Signal], bool]:
     """Persist a Signal. Returns (signal, created)."""
-    key = signal_idempotency_key(parsed.signature, side)
+    key = signal_idempotency_key(
+        parsed.signature, side, wallet_address=wallet.address
+    )
 
-    existing = (await db.execute(
-        select(Signal).where(Signal.idempotency_key == key)
-    )).scalar_one_or_none()
+    existing = await _signal_by_key(db, key)
     if existing is not None:
         return existing, False
 
@@ -100,8 +117,25 @@ async def create_signal(
         idempotency_key=key,
         processed=False,
     )
-    db.add(signal)
-    await db.flush()
+    # The database decides, not the SELECT above.
+    #
+    # The pre-check is a fast path; two concurrent runs both clear it and
+    # the loser used to raise IntegrityError straight out of the pipeline.
+    # An exception is not an idempotent outcome — the caller asked whether
+    # this signal exists and is entitled to the canonical row. The
+    # savepoint keeps the surrounding transaction usable after the
+    # conflict, so the caller's other work is not lost.
+    try:
+        async with db.begin_nested():
+            db.add(signal)
+            await db.flush()
+    except IntegrityError:
+        existing = await _signal_by_key(db, key)
+        if existing is None:
+            # Conflict on something OTHER than the identity key — a real
+            # error, not a concurrent duplicate. Never swallowed.
+            raise
+        return existing, False
 
     logger.info(
         "Signal created",

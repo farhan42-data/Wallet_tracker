@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.logging import safe_error
 from app.services.activity.service import fetch_activity, fetch_summary
 
 router = APIRouter()
@@ -36,7 +37,7 @@ async def get_activity(
             decision=decision, side=side, since=since,
         )
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, safe_error(e))
 
 
 @router.get("/summary")

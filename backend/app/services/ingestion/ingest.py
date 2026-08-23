@@ -18,7 +18,7 @@ from sqlalchemy import select, func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.logging import get_logger
+from app.core.logging import get_logger, safe_error
 from app.models.transaction import WalletTransaction, TransactionType
 from app.models.wallet import TrackedWallet, WalletStatus
 from app.models.system import SystemEvent
@@ -42,6 +42,20 @@ class IngestionResult:
     # 1-in/1-out. Usually means the wallet funded or relayed someone else's
     # trade. Counted so the gap is visible instead of silently dropped.
     ambiguous_swaps: int = 0
+    #: True when a cancellation/ownership checkpoint stopped pagination
+    #: before the provider was exhausted. The cursor is left intact, so
+    #: the next attempt resumes rather than restarting.
+    stopped_early: bool = False
+    #: The ORIGINAL exception, preserved for the caller's classifier.
+    #:
+    #: `errors` holds scrubbed TEXT, which is right for display and
+    #: useless for classification: the worker used to synthesise
+    #: `RuntimeError("Ingestion reported errors: …")` from those strings,
+    #: and a ConnectTimeout (RETRYABLE, budget 5) then classified as
+    #: UNKNOWN (budget 3) and was labelled UNCLASSIFIED_RuntimeError.
+    #: Stringifying an exception destroys its meaning; downstream code
+    #: cannot reconstruct it. Never serialised — see `as_dict`.
+    failure: Optional[BaseException] = None
     oldest_block_time: Optional[datetime] = None
     newest_block_time: Optional[datetime] = None
     # Resumption bookkeeping (G2 §4).
@@ -107,10 +121,20 @@ async def ingest_wallet_history(
     max_transactions: int = 1000,
     provider: Optional[HeliusProvider] = None,
     resume: bool = True,
+    should_continue=None,
 ) -> IngestionResult:
     """Pull and persist a wallet's transaction history.
 
     Writes are chunked per page so partial progress survives an interruption.
+
+    `should_continue` is an optional async predicate consulted BETWEEN
+    pages. It exists so a cancelled or reclaimed ingestion job stops
+    promptly instead of paginating for another minute (P0-7). It is a
+    RESPONSIVENESS mechanism only — correctness comes from the fenced
+    terminal transition, which rejects a stale worker's completion
+    whatever this predicate returned. Returning False here stops the
+    loop and leaves the cursor where it is, so the next attempt resumes
+    from the last durably persisted page.
     """
     result = IngestionResult(wallet_address=wallet.address)
     owns_provider = provider is None
@@ -126,11 +150,29 @@ async def ingest_wallet_history(
     exhausted = False
 
     async def _record_progress(cursor, is_exhausted):
-        """Persist the cursor after each page so a crash loses at most one."""
+        """COMMIT the page's rows and its cursor together.
+
+        This used to be `await db.flush()`, and the docstring claimed a
+        crash lost at most one page. That was FALSE: a flush sends the
+        statements but commits nothing, and `ingest_wallet_history`
+        contained no commit at all — the whole ingestion lived in one
+        transaction that the worker committed at the very end. A real
+        process death lost every page, and the checkpoint with them.
+
+        The provider invokes this AFTER the consumer has persisted the
+        page (see `iter_wallet_history`), so the page's rows are already
+        in this session and commit atomically with the cursor that
+        describes them. Committing the cursor first would be worse than
+        flushing: it would record progress past rows that were never
+        written, and the next attempt would skip them.
+
+        `expire_on_commit=False` on the session factory, so `wallet`
+        stays usable after this.
+        """
         nonlocal exhausted
         exhausted = is_exhausted
         wallet.ingestion_cursor = cursor
-        await db.flush()
+        await db.commit()
 
     try:
         async for page in provider.iter_wallet_history(
@@ -139,6 +181,15 @@ async def ingest_wallet_history(
             start_cursor=resume_cursor,
             on_page=_record_progress,
         ):
+            # Cancellation / ownership checkpoint, between pages.
+            if should_continue is not None and not await should_continue():
+                result.stopped_early = True
+                logger.info(
+                    "Ingestion stopped at a page boundary",
+                    wallet=wallet.address[:12], fetched=result.fetched,
+                )
+                break
+
             result.fetched += len(page)
 
             for tx in page:
@@ -163,7 +214,7 @@ async def ingest_wallet_history(
             stmt = (
                 pg_insert(WalletTransaction)
                 .values(rows)
-                .on_conflict_do_nothing(index_elements=["signature"])
+                .on_conflict_do_nothing(index_elements=["wallet_id", "signature"])
                 .returning(WalletTransaction.id)
             )
             inserted_ids = (await db.execute(stmt)).scalars().all()
@@ -206,20 +257,27 @@ async def ingest_wallet_history(
         await db.flush()
 
     except Exception as e:
-        result.errors.append(f"{type(e).__name__}: {e}")
+        result.errors.append(safe_error(e))
+        result.failure = e
         wallet.status = WalletStatus.ERROR
         # Recorded so the UI reports FAILED with a reason rather than an
         # ambiguous "not running". The cursor is deliberately KEPT so the
         # next attempt resumes instead of restarting.
-        wallet.last_ingestion_error = f"{type(e).__name__}: {e}"[:512]
+        wallet.last_ingestion_error = safe_error(e)
         wallet.history_complete = False
         wallet.history_ingested = False
         db.add(SystemEvent(
             event_type="WALLET_INGEST_FAILED",
             severity="CRITICAL",
             source="ingestion",
-            message=f"Ingestion failed for {wallet.address[:12]}…: {e}",
-            details={"error": str(e)},
+            # PERSISTED and operator-visible through the activity API, so
+            # it is outside the structlog scrubber's reach. A provider
+            # exception embeds the credentialled request URL.
+            message=(
+                f"Ingestion failed for {wallet.address[:12]}…: "
+                f"{safe_error(e)}"
+            ),
+            details={"error": safe_error(e)},
         ))
         await db.flush()
         logger.error("Ingestion failed", wallet=wallet.address, error=str(e))

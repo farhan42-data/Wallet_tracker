@@ -33,6 +33,26 @@ from tests.integration.namespace import (
 
 pytestmark = pytest.mark.asyncio
 
+
+@pytest.fixture(autouse=True)
+def _kill_switch_open(monkeypatch):
+    """Hold the deployment kill switch OPEN for this module.
+
+    These tests exercise the copy CHAIN, and several call
+    `_handle_source_buy` / `_handle_source_sell` directly, bypassing the
+    central execution gate in `handle_wallet_event`. Since BLOCKER 0 the
+    risk engine also receives the real `trading_enabled` value, so with
+    the machine's `.env` (TRADING_ENABLED=false) every one of them would
+    stop at a risk veto and prove nothing about the chain. The gate
+    itself is covered by test_execution_gate.py and
+    test_execution_authority.py.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "TRADING_ENABLED", True)
+
+
+
 SOL_MINT = "So11111111111111111111111111111111111111112"
 
 

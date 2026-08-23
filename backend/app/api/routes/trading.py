@@ -14,13 +14,42 @@ from pydantic import BaseModel
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import require_execution_token
 from app.core.database import get_db
+from app.core.logging import safe_error
 from app.services.scope import SINGLE_TENANT_USER_ID
 from app.models.position import UserPosition, PaperPosition, TradeIntent, ExecutionState
 from app.models.decision import Decision, Signal
 from app.services.runtime import state as runtime
 
 router = APIRouter()
+
+# ── THE GATE IS ON RISK-TAKING, NOT ON EVERY WRITE ──────────────────
+#
+# _STOPPING_IS_NOT_GATED
+#
+# `require_execution_token` protects actions that can START or WIDEN
+# exposure. It is deliberately absent from the actions that REDUCE it:
+#
+#     ungated   pause · emergency-stop · cancel-pending
+#     gated     resume · emergency-stop/clear · mode · execution-wallet/*
+#
+# The failure modes are not symmetric, and that asymmetry decides it.
+# An unauthenticated STOP costs missed trades. An unreachable stop costs
+# an uncontrolled trading bot holding a funded signing key — and the
+# moment you most need the kill switch is the moment a misconfigured or
+# rotated token is least likely to be at hand. A safety control that can
+# refuse its operator is not a safety control.
+#
+# The exposure is real and bounded: anyone who can reach this port can
+# halt trading. They cannot resume it, change the mode, or touch a
+# wallet — every one of those is still gated — so the worst an attacker
+# achieves is denial of trading, and recovery needs the token.
+#
+# This mirrors the rule the exit path already follows: nothing that can
+# stop you buying may stop you selling. It is also the shape of
+# `runtime/state.py`, where `can_open_new_trades` is strictly stronger
+# than `execution_enabled`.
 
 # Tenant identity comes from the shared scope context, never a local
 # constant (G2-B Gate J). Aliased here for existing call sites.
@@ -33,6 +62,8 @@ class TradingModeResponse(BaseModel):
     emergency_stop_reason: Optional[str] = None
     can_open_new_trades: bool
     blocking_reasons: List[str]
+    execution_enabled: bool
+    execution_blocking_reasons: List[str]
     previous_mode: Optional[str] = None
     last_mode_change_at: Optional[str] = None
 
@@ -54,7 +85,7 @@ async def get_trading_mode(db: AsyncSession = Depends(get_db)):
     return TradingModeResponse(**runtime.state_to_dict(state))
 
 
-@router.post("/mode", response_model=TradingModeResponse)
+@router.post("/mode", response_model=TradingModeResponse, dependencies=[Depends(require_execution_token)])
 async def set_trading_mode(
     req: SetTradingModeRequest,
     db: AsyncSession = Depends(get_db),
@@ -74,8 +105,10 @@ async def set_trading_mode(
 
     # LIVE is gated behind the execution architecture being ready (§109).
     # Until a reviewed secure signer exists, refuse honestly rather than
-    # pretending the mode is armed.
-    if req.mode == "LIVE":
+    # pretending the mode is armed. The condition is the same structural
+    # fact the execution gate consults, so this route and the pipeline
+    # cannot disagree about whether LIVE is reachable.
+    if req.mode in runtime.SIGNING_MODES and not runtime.live_execution_supported():
         raise HTTPException(
             409,
             "LIVE trading is unavailable: no reviewed secure signer is "
@@ -86,27 +119,30 @@ async def set_trading_mode(
     try:
         state = await runtime.set_trading_mode(db, DEFAULT_USER_ID, req.mode)
     except PermissionError as e:
-        raise HTTPException(409, str(e))
+        raise HTTPException(409, safe_error(e))
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, safe_error(e))
 
     return TradingModeResponse(**runtime.state_to_dict(state))
 
 
 @router.post("/pause", response_model=TradingModeResponse)
 async def pause_trading(db: AsyncSession = Depends(get_db)):
-    """Pause all automated trading — persisted backend state."""
+    """Pause all automated trading — persisted backend state.
+
+    UNGATED, deliberately. See `_STOPPING_IS_NOT_GATED` above.
+    """
     state = await runtime.pause_trading(db, DEFAULT_USER_ID)
     return TradingModeResponse(**runtime.state_to_dict(state))
 
 
-@router.post("/resume", response_model=TradingModeResponse)
+@router.post("/resume", response_model=TradingModeResponse, dependencies=[Depends(require_execution_token)])
 async def resume_trading(db: AsyncSession = Depends(get_db)):
     """Resume automated trading. Refuses while emergency stop is active."""
     try:
         state = await runtime.resume_trading(db, DEFAULT_USER_ID)
     except PermissionError as e:
-        raise HTTPException(409, str(e))
+        raise HTTPException(409, safe_error(e))
     return TradingModeResponse(**runtime.state_to_dict(state))
 
 
@@ -116,6 +152,11 @@ async def emergency_stop(
     db: AsyncSession = Depends(get_db),
 ):
     """Emergency stop — highest priority, blocks all new entries (§78, §107).
+
+    UNGATED, deliberately. See `_STOPPING_IS_NOT_GATED` above. This is
+    the kill switch; it is the last endpoint that should ever be able to
+    refuse its operator.
+
 
     Never falsely reports positions as closed. Position closure requires a
     working execution path and blockchain confirmation; while execution is
@@ -182,7 +223,7 @@ async def emergency_stop(
     }
 
 
-@router.post("/emergency-stop/clear", response_model=TradingModeResponse)
+@router.post("/emergency-stop/clear", response_model=TradingModeResponse, dependencies=[Depends(require_execution_token)])
 async def clear_emergency_stop(db: AsyncSession = Depends(get_db)):
     """Clear an emergency stop. Mode stays OFF until deliberately re-enabled."""
     state = await runtime.clear_emergency_stop(db, DEFAULT_USER_ID)
@@ -191,7 +232,12 @@ async def clear_emergency_stop(db: AsyncSession = Depends(get_db)):
 
 @router.post("/cancel-pending")
 async def cancel_pending_orders(db: AsyncSession = Depends(get_db)):
-    """Cancel all pending trade intents that have not been submitted."""
+    """Cancel all pending trade intents that have not been submitted.
+
+    UNGATED, deliberately. See `_STOPPING_IS_NOT_GATED` above. Cancelling
+    an intent that has not been broadcast removes exposure and can never
+    create it.
+    """
     pending = await db.execute(
         select(TradeIntent).where(
             TradeIntent.user_id == DEFAULT_USER_ID,

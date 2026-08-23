@@ -44,6 +44,10 @@ class RiskContext:
     max_total_exposure_pct: float = settings.MAX_TOTAL_EXPOSURE_PCT
     max_daily_loss_pct: float = settings.MAX_DAILY_LOSS_PCT
     max_slippage_bps: int = settings.MAX_SLIPPAGE_BPS
+    # Our position as a share of OBSERVED liquidity. Same setting the
+    # sizer caps against, so the stage that sizes and the stage that
+    # vetoes cannot disagree about the limit.
+    max_liquidity_share_pct: float = settings.MAX_LIQUIDITY_SHARE_PCT
 
     # System state
     trading_enabled: bool = settings.TRADING_ENABLED
@@ -157,7 +161,52 @@ class RiskEngine:
             )
 
     def _check_liquidity(self, ctx: RiskContext, result: RiskCheckResult):
-        if ctx.liquidity_usd is not None and ctx.liquidity_usd < 1000:
-            result.vetoes.append(f"Insufficient liquidity: ${ctx.liquidity_usd:,.0f}")
-        elif ctx.liquidity_usd is None:
-            result.vetoes.append("Liquidity data unavailable")
+        """Veto on OUR SHARE of known depth, never on depth being absent.
+
+        This used to veto whenever `liquidity_usd` was None, and whenever
+        it fell below a flat $1,000. Both rejected the case the product
+        exists for.
+
+        The liquidity figure is `liquidity_proxy_sol` — the SOL volume of
+        prints we have stored for the token in the preceding 30 minutes.
+        For a token first seen moments ago that is the source's own buy
+        and nothing else, so at the configured reference rate the flat
+        floor rejected every source buy under 5 SOL. Reproduced across
+        the range: 0.5 SOL -> $100 -> veto; 4.9 SOL -> $980 -> veto.
+
+        Absent data is now handled where it belongs — the sizer applies a
+        conservative cap and labels the decision UNKNOWN_NO_DEPTH_DATA —
+        and this check asks the question a veto layer should ask: is the
+        position we are about to take large relative to the depth we can
+        actually see?
+
+        Nothing here pretends missing data is reliable data. A None
+        liquidity records an explicit reason and never contributes to an
+        approval that reads as depth-checked.
+        """
+        if ctx.liquidity_usd is None:
+            result.reasons.append(
+                "Liquidity: NO DEPTH DATA. Position was sized under the "
+                "conservative unknown-liquidity cap. This is not a "
+                "measurement and must not be read as one."
+            )
+            return
+
+        if ctx.liquidity_usd <= 0:
+            result.vetoes.append(
+                "Observed liquidity is zero — no traded volume to size against"
+            )
+            return
+
+        share_pct = (ctx.proposed_position_usd / ctx.liquidity_usd) * 100.0
+        if share_pct > ctx.max_liquidity_share_pct:
+            result.vetoes.append(
+                f"Position would be {share_pct:.1f}% of observed liquidity "
+                f"(${ctx.liquidity_usd:,.0f}), above the "
+                f"{ctx.max_liquidity_share_pct:.1f}% limit"
+            )
+        else:
+            result.reasons.append(
+                f"Liquidity: {share_pct:.2f}% of ${ctx.liquidity_usd:,.0f} "
+                f"observed traded volume (a proxy for depth, not pool depth)"
+            )

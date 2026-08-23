@@ -1,0 +1,50 @@
+# What must never enter the backend image.
+#
+# The Dockerfile does `COPY . .`, so without this file the build context
+# is the entire backend directory. Three separate problems, one fix.
+#
+# 1. SECRETS. `backend/.env` is a symlink to the repository-root `.env`,
+#    which holds HELIUS_API_KEY, the Supabase connection string and —
+#    once live execution is configured — EXECUTION_KEY_ENCRYPTION_KEY,
+#    the wrapping key for the delegated signing wallet. A key baked into
+#    an image layer is in every registry, every cache and every pull,
+#    and cannot be rotated out of a layer that already shipped. Secrets
+#    reach a container through the environment at RUN time, never
+#    through the build.
+#
+# 2. SIZE AND CORRECTNESS. `venv/` and `venv312/` are ~741MB of macOS
+#    binaries. Copying them into a linux/amd64 image is slow and
+#    actively harmful: they shadow nothing useful and the wheels inside
+#    them cannot execute.
+#
+# 3. TEST AND TOOL RESIDUE. Caches and coverage artefacts are noise in a
+#    layer.
+
+# ── Secrets. First, and non-negotiable. ─────────────────────────────
+.env
+.env.*
+*.pem
+*.key
+
+# ── Virtualenvs ─────────────────────────────────────────────────────
+venv/
+venv312/
+.venv/
+env/
+
+# ── Python residue ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ── VCS and editors ─────────────────────────────────────────────────
+.git/
+.gitignore
+.DS_Store
+.vscode/
+.idea/

@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import require_execution_token
 from app.core.database import get_db
 from app.models.wallet import ResearchExperiment
 from app.services.validation.runner import ValidationConfig, run_walk_forward
@@ -49,7 +50,10 @@ class WalkForwardRequest(BaseModel):
     span_end: Optional[datetime] = None
 
 
-@router.post("/walk-forward")
+@router.post(
+    "/walk-forward",
+    dependencies=[Depends(require_execution_token)],
+)
 async def create_walk_forward(
     req: WalkForwardRequest,
     db: AsyncSession = Depends(get_db),

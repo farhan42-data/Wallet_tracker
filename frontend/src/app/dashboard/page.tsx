@@ -3,6 +3,7 @@
 import { useState } from "react";
 import useSWR from "swr";
 import {
+  API_BASE,
   ActivityEvent,
   ActivityResponse,
   ActivitySummary,
@@ -13,10 +14,17 @@ import {
   getDetailedHealth,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { CopyPerformancePanel } from "@/components/execution/CopyPerformancePanel";
+import { SourceVsMine } from "@/components/execution/SourceVsMine";
+import { LIVE_MS, STEADY_MS } from "@/lib/swr";
 
-const REFRESH_MS = 2000; // §35
+// §35. The single live cadence, shared with every other page.
+const REFRESH_MS = LIVE_MS;
 
 const STATUS_STYLE: Record<string, string> = {
+  // A real fill and a simulated one must never look the same.
+  LIVE_FILLED: "bg-[var(--accent-red)]/20 text-[var(--accent-red)] font-bold",
+  LIVE_EXIT_FILLED: "bg-[var(--accent-purple)]/20 text-[var(--accent-purple)] font-bold",
   PAPER_FILLED: "bg-[var(--accent-green)]/15 text-[var(--accent-green)]",
   MIRROR_EXIT_FILLED: "bg-[var(--accent-blue)]/15 text-[var(--accent-blue)]",
   NO_POSITION_HELD: "bg-[var(--text-muted)]/15 text-[var(--text-muted)]",
@@ -44,10 +52,32 @@ export default function LiveActivityPage() {
   const [decisionFilter, setDecisionFilter] = useState<string>("");
   const [expanded, setExpanded] = useState<string | null>(null);
 
-  const { data, error, isLoading } = useSWR<ActivityResponse>(
+  const { data, error, isLoading, isValidating } = useSWR<ActivityResponse>(
     ["activity", sideFilter, decisionFilter],
     () => getActivity(100, { side: sideFilter, decision: decisionFilter }),
-    { refreshInterval: REFRESH_MS }
+    {
+      refreshInterval: REFRESH_MS,
+
+      // The request takes ~2.2s against Supabase Tokyo while this polls
+      // every 2s. SWR restarts the refresh timer only after a request
+      // settles, so polls do not stack — but a filter change or a focus
+      // revalidation can still fire while one is in flight. Deduping
+      // over a window wider than the measured p95 (~3.1s) collapses
+      // those into the single request already running, so there is only
+      // ever one activity fetch in flight per data stream.
+      dedupingInterval: 4000,
+
+      // Without this, changing a filter changes the SWR key, `data`
+      // becomes undefined, and the whole feed is replaced by
+      // "Loading activity…" for the ~2s the request takes. The previous
+      // page stays on screen instead, marked stale by `isValidating`.
+      keepPreviousData: true,
+
+      // A slow refresh must never blank valid data. SWR keeps the last
+      // successful value on error by default; the render path below is
+      // what has to honour it.
+      revalidateOnFocus: false,
+    }
   );
 
   const { data: summary } = useSWR<ActivitySummary>(
@@ -59,7 +89,7 @@ export default function LiveActivityPage() {
   const { data: health } = useSWR<DetailedHealth>(
     "activity-health",
     getDetailedHealth,
-    { refreshInterval: 10000 }
+    { refreshInterval: STEADY_MS }
   );
 
   const listener = health?.components?.websocket_listener as
@@ -67,20 +97,15 @@ export default function LiveActivityPage() {
     | undefined;
 
   // §62: an API error is not the same as an empty feed. Say which it is.
-  if (error) {
-    return (
-      <div className="rounded-xl border border-[var(--accent-red)] bg-[var(--accent-red)]/5 p-6">
-        <h3 className="font-bold text-[var(--accent-red)]">
-          Live Activity unavailable
-        </h3>
-        <p className="mt-2 text-sm text-[var(--text-secondary)]">
-          {error instanceof ApiError ? error.message : String(error)}
-        </p>
-        <p className="mt-2 text-xs text-[var(--text-muted)]">
-          This is a backend error, not an empty feed.
-        </p>
-      </div>
-    );
+  //
+  // Only take over the page when there is nothing to show. This used to
+  // `return <ActivityErrorPanel/>` on ANY error, so a single failed
+  // background refresh threw away a feed that was already on screen and
+  // still perfectly valid — the user lost their data because one poll
+  // out of many timed out. When data exists the error becomes a banner
+  // above it instead: still honest, still visible, non-destructive.
+  if (error && !data) {
+    return <ActivityErrorPanel error={error} />;
   }
 
   const events = data?.events ?? [];
@@ -94,6 +119,12 @@ export default function LiveActivityPage() {
           </h2>
           <p className="text-sm text-[var(--text-muted)]">
             Real pipeline trace · refreshing every {REFRESH_MS / 1000}s
+            {/* Says a refresh is in progress WITHOUT hiding the data
+                that is already rendered below. The old code could only
+                express "loading" by replacing the whole feed. */}
+            {isValidating && data ? (
+              <span className="ml-2 text-[var(--accent-blue)]">· updating…</span>
+            ) : null}
           </p>
         </div>
         {listener && (
@@ -116,6 +147,19 @@ export default function LiveActivityPage() {
           </div>
         )}
       </div>
+
+      {/* A refresh failed, but the data below is real and still valid.
+          Never silently swallowed, never allowed to blank the feed. */}
+      {error && data && (
+        <div className="rounded-lg border border-[var(--accent-yellow)]/40 bg-[var(--accent-yellow)]/5 px-4 py-3">
+          <p className="text-xs font-medium text-[var(--accent-yellow)]">
+            Showing the last successful load — the most recent refresh failed
+          </p>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            {error instanceof ApiError ? error.message : String(error)}
+          </p>
+        </div>
+      )}
 
       {/* Stage counters */}
       {summary && (
@@ -162,6 +206,11 @@ export default function LiveActivityPage() {
           </button>
         ))}
       </div>
+
+      {/* My copy-trading performance — paper and live, side by side,
+          never summed. Above the feed because "how am I doing?" is the
+          question a user opens this page with. */}
+      <CopyPerformancePanel />
 
       {/* Feed */}
       <div className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-card)]">
@@ -302,7 +351,13 @@ function ActivityRow({
       {expanded && (
         <tr className="border-b border-[var(--border-color)]/50 bg-[var(--bg-tertiary)]/30">
           <td colSpan={10} className="px-4 py-3">
-            <div className="grid gap-4 lg:grid-cols-3">
+            {/* SOURCE vs MINE, first and prominent.
+                The detail grid below it is the engineering trace; this
+                is the product question — they bought this, what did I
+                do about it, and why. */}
+            <SourceVsMine event={e} />
+
+            <div className="mt-4 grid gap-4 lg:grid-cols-3">
               <div>
                 <p className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
                   Event
@@ -395,6 +450,84 @@ function Row({ k, v }: { k: string; v: string }) {
     <div className="flex justify-between gap-3">
       <dt className="text-[11px] text-[var(--text-muted)]">{k}</dt>
       <dd className="mono text-[11px] text-[var(--text-secondary)]">{v}</dd>
+    </div>
+  );
+}
+
+/**
+ * Says what actually went wrong.
+ *
+ * The previous panel had one message for every failure — "Cannot reach
+ * the backend at http://localhost:8000. Is it running?" — which was
+ * printed whenever `fetch` rejected. A backend that was running and
+ * returning HTTP 500 produced exactly that text, because a 500 raised
+ * outside the CORS layer carries no Access-Control-Allow-Origin header
+ * and the browser rejects it with the same TypeError as an unreachable
+ * host. Users were told to restart a process that was already up.
+ */
+function ActivityErrorPanel({ error }: { error: unknown }) {
+  const api = error instanceof ApiError ? error : null;
+  const kind = api?.kind ?? "HTTP";
+
+  const TITLE: Record<string, string> = {
+    NETWORK: "Backend not reachable",
+    BLOCKED: "Backend reachable, but the browser blocked the response",
+    HTTP: `Backend error — HTTP ${api?.status ?? "?"}`,
+    PARSE: "Backend returned an unreadable response",
+  };
+
+  const NEXT_STEP: Record<string, string> = {
+    NETWORK:
+      "Nothing is listening at that address. Start the backend, or point " +
+      "NEXT_PUBLIC_API_URL at wherever it is actually running.",
+    BLOCKED:
+      "This is a CORS configuration problem, not an outage. The backend " +
+      "is answering but does not allow this page's origin.",
+    HTTP:
+      "The backend was reached and answered. This is a server-side fault " +
+      "— check the backend logs and /api/health/detailed. Restarting the " +
+      "frontend will not help.",
+    PARSE:
+      "The backend answered but the body was not JSON. Something between " +
+      "the browser and FastAPI may be rewriting the response.",
+  };
+
+  return (
+    <div className="rounded-xl border border-[var(--accent-red)] bg-[var(--accent-red)]/5 p-6">
+      <h3 className="font-bold text-[var(--accent-red)]">
+        {TITLE[kind] ?? "Live Activity unavailable"}
+      </h3>
+
+      <p className="mt-2 text-sm text-[var(--text-secondary)]">
+        {api ? api.message : String(error)}
+      </p>
+
+      <p className="mt-3 text-xs text-[var(--text-muted)]">
+        {NEXT_STEP[kind]}
+      </p>
+
+      {/* State the two facts plainly rather than leaving them implied. */}
+      <div className="mt-4 flex flex-wrap gap-2 text-[11px]">
+        <span className="rounded bg-[var(--bg-tertiary)] px-2 py-1 font-mono text-[var(--text-muted)]">
+          backend reached: {api ? String(api.backendReached) : "unknown"}
+        </span>
+        <span className="rounded bg-[var(--bg-tertiary)] px-2 py-1 font-mono text-[var(--text-muted)]">
+          failure: {kind}
+        </span>
+        {api?.status ? (
+          <span className="rounded bg-[var(--bg-tertiary)] px-2 py-1 font-mono text-[var(--text-muted)]">
+            status: {api.status}
+          </span>
+        ) : null}
+        <span className="rounded bg-[var(--bg-tertiary)] px-2 py-1 font-mono text-[var(--text-muted)]">
+          api: {API_BASE === "" ? "/api (server-side proxy)" : API_BASE}
+        </span>
+      </div>
+
+      <p className="mt-3 text-xs text-[var(--text-muted)]">
+        This is a real failure, not an empty feed. No data is being hidden
+        or substituted.
+      </p>
     </div>
   );
 }

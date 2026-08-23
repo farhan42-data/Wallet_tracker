@@ -9,7 +9,7 @@ from datetime import datetime
 from enum import Enum as PyEnum
 
 from sqlalchemy import (
-    String, Float, Integer, DateTime, Enum, ForeignKey, Index, Text,
+    String, Float, Integer, DateTime, Enum, ForeignKey, Index, Text, text,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -144,9 +144,39 @@ class Decision(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     decision_latency_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
+    # ── Sizing record (migration 0014) ──────────────────────────────
+    #
+    # Why the copy was the size it was. Previously the size reached the
+    # database only as `trade_intents.amount_sol`, and an intent exists
+    # only when the decision was to trade — so every SKIP lost the entire
+    # capital story, and "the wallet is not good enough" was
+    # indistinguishable from "we could not fund it".
+    #
+    # All nullable: NULL means the decision predates sizing being
+    # recorded. `approved_notional_sol = 0.0` is a different statement —
+    # sizing ran and produced nothing.
+    source_value_sol: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    available_capital_sol: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    requested_notional_sol: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    approved_notional_sol: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    binding_constraint: Mapped[Optional[str]] = mapped_column(String(48), nullable=True)
+    sizing_method: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    #: Whether depth was measured or substituted for. Persisted so no
+    #: reader can mistake an absent signal for a reliable one.
+    liquidity_quality: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    #: The full constraint ladder — every cap, not just the binding one.
+    sizing_detail: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
+
     __table_args__ = (
         Index("ix_decisions_user_time", "user_id", "created_at"),
         Index("ix_decisions_outcome", "outcome"),
+        # One decision per signal, enforced by the database rather than by
+        # a SELECT that two concurrent runs both pass. Partial because
+        # signal_id is nullable and several NULLs must stay legal.
+        Index(
+            "uq_decisions_signal_id", "signal_id", unique=True,
+            postgresql_where=text("signal_id IS NOT NULL"),
+        ),
     )
 
 
@@ -173,13 +203,37 @@ class RiskEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     # Related entities
     decision_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("decisions.id"), nullable=True,
+        UUID(as_uuid=True), ForeignKey("decisions.id", ondelete="CASCADE"), nullable=True,
     )
     position_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
 
     resolved: Mapped[bool] = mapped_column(default=False)
 
     __table_args__ = (
+        # DOMAIN INVARIANT: one Decision carries exactly one risk
+        # verdict.
+        #
+        # Established from the code, not assumed: `persist_risk_event`
+        # in strategy/persistence.py is the ONLY writer of this table,
+        # and it emits exactly one RISK_APPROVED or RISK_REJECTED per
+        # decision. Consumers (activity feed, portfolio counts,
+        # analytics) read events, never a set per decision. So
+        # decision_id is the correct idempotency boundary.
+        #
+        # PARTIAL on purpose. The class docstring describes a broader
+        # table — "vetoes, limit breaches, alerts" — and a limit breach
+        # or standing alert is not tied to one decision. Those keep a
+        # NULL decision_id and stay unconstrained; only the
+        # decision-linked verdict is made unique.
+        #
+        # Nothing enforced this before: it was the only downstream table
+        # with no idempotency key, so a retried attempt wrote a second
+        # verdict for the same decision. Production already contains one
+        # such pair (2026-08-17).
+        Index(
+            "uq_risk_events_decision_id", "decision_id", unique=True,
+            postgresql_where=text("decision_id IS NOT NULL"),
+        ),
         Index("ix_risk_events_user_time", "user_id", "created_at"),
         Index("ix_risk_events_severity", "severity"),
     )

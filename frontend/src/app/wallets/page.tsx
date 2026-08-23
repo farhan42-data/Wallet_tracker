@@ -13,6 +13,7 @@ import {
 } from "@/lib/api";
 import { getResearchPopulation } from "@/lib/api";
 import { cn, shortenAddress, formatPct, pnlColor, formatSOL } from "@/lib/utils";
+import { LIVE_MS, SLOW_MS } from "@/lib/swr";
 
 /** Base58 alphabet — Solana addresses exclude 0, O, I, l. */
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]+$/;
@@ -24,6 +25,14 @@ const STATE_STYLE: Record<string, string> = {
   COMPLETED: "bg-emerald-500/15 text-emerald-300",
   RUNNING: "bg-blue-500/15 text-blue-300",
   QUEUED: "bg-blue-500/15 text-blue-300",
+  // Durable ingestion job states (P0-7). COMPLETED already exists
+  // above and stays green; the rest must never read as healthy.
+  PENDING: "bg-blue-500/15 text-blue-300",
+  PROCESSING: "bg-blue-500/15 text-blue-300",
+  RETRYABLE: "bg-amber-500/15 text-amber-300",
+  POISONED: "bg-red-500/15 text-red-300",
+  CANCELLED: "bg-[var(--bg-tertiary)] text-[var(--text-muted)]",
+  NOT_CONFIGURED: "bg-amber-500/15 text-amber-300",
   PARTIAL: "bg-amber-500/15 text-amber-300",
   FAILED: "bg-red-500/15 text-red-300",
   NEVER_RUN: "bg-[var(--bg-tertiary)] text-[var(--text-muted)]",
@@ -46,6 +55,12 @@ const STATE_HELP: Record<string, string> = {
     "The database says MONITORING but the listener holds no subscription for this address.",
   PARTIAL: "Transactions exist but ingestion never reported completion.",
   NEVER_RUN: "Historical ingestion has not been run for this wallet.",
+  PENDING: "Ingestion is durably queued and waiting for a worker.",
+  PROCESSING: "A worker holds this ingestion job and is running it.",
+  RETRYABLE: "Ingestion failed transiently and is scheduled to retry.",
+  POISONED: "Ingestion failed repeatedly and stopped. Operator action needed.",
+  CANCELLED: "Ingestion was cancelled, usually because the wallet was removed.",
+  NOT_CONFIGURED: "No blockchain data provider is configured, so ingestion cannot run.",
   INSUFFICIENT_HISTORY:
     "Fewer than 15 settled trades — too little history to score.",
   NOT_ANALYSED: "Wallet intelligence has not been computed.",
@@ -206,7 +221,7 @@ export default function WalletsPage() {
   const { data, error, isLoading, mutate } = useSWR(
     "tracked-wallets",
     () => getTrackedWallets(),
-    { refreshInterval: 15000 }
+    { refreshInterval: LIVE_MS }
   );
   const counts = data?.counts;
   // Research eligibility comes from the one authoritative service, so this
@@ -214,7 +229,7 @@ export default function WalletsPage() {
   const { data: population } = useSWR(
     "research-population",
     getResearchPopulation,
-    { refreshInterval: 30000 }
+    { refreshInterval: SLOW_MS }
   );
   const eligibilityByAddress = new Map(
     (population?.wallets ?? []).map((d) => [d.wallet_address, d])
@@ -516,7 +531,7 @@ export default function WalletsPage() {
                           act(
                             w.id,
                             () => triggerIngestion(w.id),
-                            "Ingestion requested — worker not running yet."
+                            "Ingestion requested. A durable job was queued; the worker picks it up."
                           )
                         }
                         disabled={busyId === w.id}

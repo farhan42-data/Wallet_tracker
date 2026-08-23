@@ -1,0 +1,9 @@
+Next.js serves this directory at the site root.
+
+It is kept in git even while empty because `Dockerfile` runs
+
+    COPY --from=builder /app/public ./public
+
+and Docker fails a COPY whose source path does not exist. The frontend
+image therefore could not be built at all until this file existed —
+`next build` succeeded locally and the container build stopped here.

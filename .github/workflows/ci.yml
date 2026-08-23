@@ -1,0 +1,180 @@
+# The regression, run by a machine instead of by memory.
+#
+# Before this, the suite ran only when someone typed the command. 2000+
+# tests that assert real safety properties — the double-buy guard, the
+# key never leaving the vault, the auth gate's coverage — are worth
+# nothing on the commit where somebody was in a hurry.
+#
+# PYTHON 3.12, DELIBERATELY. The Dockerfile builds on python:3.12-slim.
+# A suite green on a different interpreter than the one that ships is a
+# suite testing something the users never run — which was literally the
+# case here: the pins said "Python 3.9 compatible" while production ran
+# 3.12, and pandas 2.0.3 has no 3.12 wheel at all.
+#
+# POSTGRESQL, NOT SQLITE. Cascades, partial unique indexes, CHECK
+# constraints, `FOR UPDATE SKIP LOCKED` and `ON CONFLICT` are all
+# load-bearing here and several are tested directly. SQLite would turn
+# those tests into decoration.
+#
+# WHAT IS NOT RUN, AND WHY. Nothing here touches Jupiter, Helius, devnet
+# or Supabase. Those tests need credentials and a network this runner
+# does not have, and a CI job that fails for environment reasons teaches
+# people to ignore CI.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The suite's own default. Stated explicitly so a change to the
+  # default is visible here rather than silently inherited.
+  WALLET_AUTOPILOT_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5433/wallet_autopilot_test
+
+jobs:
+  backend:
+    name: Backend suite (py3.12 · postgres 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        # Matches docker-compose.test.yml. Postgres 16 provides
+        # gen_random_uuid() natively, which migration 0005 uses as a
+        # server default.
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: wallet_autopilot_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          # 5433, not 5432: `tests/database.py` refuses any endpoint that
+          # is not the disposable local test instance, and the port is
+          # part of that identity.
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build schema and migrate to head
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ env.WALLET_AUTOPILOT_TEST_DATABASE_URL }}
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: python ../scripts/bootstrap_test_db.py --reset
+
+      - name: Assert the database is at the repository migration head
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ env.WALLET_AUTOPILOT_TEST_DATABASE_URL }}
+          PYTHONPATH: ${{ github.workspace }}/backend
+        run: |
+          current=$(python -m alembic current 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
+          head=$(python -m alembic heads 2>/dev/null | grep -v '^INFO' | tr -d ' \n')
+          echo "current: ${current:-none}"
+          echo "head:    ${head:-none}"
+          # A migration added without being applied here would otherwise
+          # be caught only by whichever test happened to touch the new
+          # column.
+          [ "$current" = "$head" ] || {
+            echo "::error::Test database is not at the repository migration head."
+            exit 1
+          }
+
+      - name: pytest
+        working-directory: backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/backend
+        # `scripts/test-local.sh` is deliberately NOT used: it manages a
+        # Docker container and takes a whole-lifecycle lock, both of
+        # which the service container and job isolation already provide.
+        run: python -m pytest -q --maxfail=1
+
+  frontend:
+    name: Frontend (typecheck · build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Build
+        working-directory: frontend
+        # Also typechecks the /api proxy route handler against Next's
+        # generated route types, which `tsc --noEmit` alone does not.
+        run: npx next build
+
+  secrets:
+    name: No secrets committed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Refuse a tracked environment file
+        # `.gitignore` covers these, but `git add -f` does not care, and
+        # this repository's secrets include the wrapping key for the
+        # delegated signing wallet — losing or leaking it is not a
+        # recoverable mistake.
+        #
+        # `git ls-files` rather than a filesystem check on purpose: the
+        # question is what is COMMITTED, not what exists in a checkout.
+        run: |
+          tracked=$(git ls-files -- '.env' '**/.env' '*.env.local' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::Environment files are tracked by git:"
+            echo "$tracked"
+            exit 1
+          fi
+          echo "no tracked environment files"
+
+      - name: Refuse a tracked database dump
+        # `backups/` holds a 25MB dump of the production database. It is
+        # gitignored; this is the check that it stays that way.
+        run: |
+          tracked=$(git ls-files -- '*.sql' 'backups/**' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::A database dump or backup is tracked by git:"
+            echo "$tracked"
+            exit 1
+          fi
+          echo "no tracked dumps"
