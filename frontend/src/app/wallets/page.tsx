@@ -106,6 +106,12 @@ function AddWalletModal({
 }) {
   const [address, setAddress] = useState("");
   const [label, setLabel] = useState("");
+  // WHEN monitoring starts, not WHETHER. Either way the backend ends up
+  // watching this wallet: added without it, the wallet is INGESTING
+  // until the historical backfill completes and is then promoted to
+  // MONITORING automatically. This only decides whether the listener
+  // subscribes now or after that finishes.
+  const [monitorImmediately, setMonitorImmediately] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -121,7 +127,11 @@ function AddWalletModal({
     setSubmitting(true);
     setError("");
     try {
-      const wallet = await addTrackedWallet(address.trim(), label.trim() || undefined);
+      const wallet = await addTrackedWallet(
+        address.trim(),
+        label.trim() || undefined,
+        monitorImmediately
+      );
       onAdded(wallet);
       setAddress("");
       setLabel("");
@@ -172,6 +182,57 @@ function AddWalletModal({
               className="mt-1 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent-blue)] focus:outline-none disabled:opacity-50"
             />
           </div>
+          {/* The choice the user asked for, stated in terms of what
+              actually differs. Neither option skips ingestion and
+              neither leaves the wallet unwatched. */}
+          <fieldset className="rounded-lg border border-[var(--border-color)] p-3">
+            <legend className="px-1 text-xs font-medium text-[var(--text-secondary)]">
+              When should we start watching for new trades?
+            </legend>
+            <label className="flex cursor-pointer items-start gap-2 py-1">
+              <input
+                type="radio"
+                name="monitor-start"
+                checked={!monitorImmediately}
+                onChange={() => setMonitorImmediately(false)}
+                disabled={submitting}
+                className="mt-0.5"
+              />
+              <span className="text-xs">
+                <span className="font-medium text-[var(--text-primary)]">
+                  After the history loads
+                </span>
+                <span className="block text-[var(--text-muted)]">
+                  Backfill and score the wallet first, then start
+                  monitoring automatically. Its first trades can be
+                  copied straight away, but any trade during the
+                  backfill is missed.
+                </span>
+              </span>
+            </label>
+            <label className="flex cursor-pointer items-start gap-2 py-1">
+              <input
+                type="radio"
+                name="monitor-start"
+                checked={monitorImmediately}
+                onChange={() => setMonitorImmediately(true)}
+                disabled={submitting}
+                className="mt-0.5"
+              />
+              <span className="text-xs">
+                <span className="font-medium text-[var(--text-primary)]">
+                  Immediately
+                </span>
+                <span className="block text-[var(--text-muted)]">
+                  Subscribe now, load history in parallel. Nothing is
+                  missed, but until the history is scored the engine
+                  records early trades as WATCH rather than copying
+                  them.
+                </span>
+              </span>
+            </label>
+          </fieldset>
+
           {error && (
             <div className="rounded-lg border border-[var(--accent-red)] bg-[var(--accent-red)]/10 px-3 py-2">
               <p className="text-xs text-[var(--accent-red)]">{error}</p>

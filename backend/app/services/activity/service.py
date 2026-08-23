@@ -526,25 +526,63 @@ async def fetch_activity(
     }
 
 
-async def fetch_summary(db: AsyncSession) -> dict:
-    """Counts by stage, for the Live Activity header."""
+async def fetch_summary(
+    db: AsyncSession, user_id: Optional[uuid.UUID] = None,
+) -> dict:
+    """Counts by stage, for the Live Activity header.
+
+    USER-SCOPED, which it was not. `open_positions` counted every
+    `PaperPosition` row in the table regardless of owner, so this header
+    reported 13 while the Trading page and the Overview — both correctly
+    scoped — reported 11. Two of the rows belong to other user_ids left
+    over from earlier testing.
+
+    The disagreement was the visible symptom; the defect is that a
+    single-tenant deployment had one query that quietly aggregated
+    across tenants. Scoping it makes the three pages agree because they
+    are finally counting the same thing, rather than by coincidence.
+
+    `user_id` defaults to the single-tenant user, so the deployment gets
+    the right scope without every caller remembering to pass one. It is
+    a PARAMETER rather than a constant read inside because tests build
+    their data under a namespaced user, and a function that can only
+    ever count one hardcoded user cannot be tested against data it
+    created — the alternative was leaving it unscoped, which is the bug.
+    """
+    from app.services.scope import SINGLE_TENANT_USER_ID
+
+    uid = user_id or SINGLE_TENANT_USER_ID
     today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
 
-    signals_total = (await db.execute(
+    # Signals carry no `user_id` of their own — they belong to a user
+    # through the tracked wallet that produced them, so the scope is a
+    # join rather than a column.
+    from app.models.wallet import TrackedWallet
+
+    _signals_for_user = (
         select(func.count()).select_from(Signal)
-    )).scalar() or 0
+        .join(TrackedWallet, TrackedWallet.id == Signal.wallet_id)
+        .where(TrackedWallet.user_id == uid)
+    )
+    signals_total = (await db.execute(_signals_for_user)).scalar() or 0
     signals_today = (await db.execute(
-        select(func.count()).select_from(Signal).where(Signal.detected_at >= today)
+        _signals_for_user.where(Signal.detected_at >= today)
     )).scalar() or 0
     decisions_total = (await db.execute(
         select(func.count()).select_from(Decision)
+        .where(Decision.user_id == uid)
     )).scalar() or 0
     orders_total = (await db.execute(
         select(func.count()).select_from(PaperOrder)
+        .where(PaperOrder.user_id == uid)
     )).scalar() or 0
     open_positions = (await db.execute(
         select(func.count()).select_from(PaperPosition)
-        .where(PaperPosition.is_open == True)
+        .where(PaperPosition.user_id == uid, PaperPosition.is_open == True)
+    )).scalar() or 0
+    live_open_positions = (await db.execute(
+        select(func.count()).select_from(UserPosition)
+        .where(UserPosition.user_id == uid, UserPosition.is_open == True)
     )).scalar() or 0
 
     return {
@@ -552,6 +590,12 @@ async def fetch_summary(db: AsyncSession) -> dict:
         "signals_today": signals_today,
         "decisions_total": decisions_total,
         "paper_orders_total": orders_total,
+        # Named for the ledger it counts. The header labelled this
+        # "OPEN POSITIONS" with no ledger, next to LIVE/PAPER panels
+        # that each report their own — so a reader had no way to know
+        # which book the number described.
         "open_positions": open_positions,
+        "paper_open_positions": open_positions,
+        "live_open_positions": live_open_positions,
         "status": "OK" if signals_total else "NO_DATA",
     }

@@ -201,9 +201,15 @@ class TestActivityApi:
         assert ev["detection_latency_ms"] > 0
 
     async def test_summary_counts_are_real(self, monitored_wallet):
+        # Scoped to THIS test's namespace user. `fetch_summary` counts
+        # one user's rows — it previously counted every row in the
+        # table, which is what made the dashboard's three pages disagree
+        # about how many positions were open. Passing the namespace user
+        # also makes the assertions below about this test's own data
+        # rather than about whatever else the database happens to hold.
         await run_buy(monitored_wallet, "act_sum_" + uuid.uuid4().hex[:12])
         async with db_module.async_session_factory() as db:
-            s = await fetch_summary(db)
+            s = await fetch_summary(db, user_id=monitored_wallet["user_id"])
         assert s["status"] == "OK"
         assert s["signals_total"] >= 1
         assert s["paper_orders_total"] >= 1

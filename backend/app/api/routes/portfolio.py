@@ -44,16 +44,48 @@ async def get_portfolio_overview(
     now = datetime.now(timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
+    # ── Counters. USER-SCOPED, and the position count follows the MODE ──
+    #
+    # Two defects lived in this one statement.
+    #
+    # 1. `open_positions` counted `user_positions` unconditionally. That
+    #    is the LIVE ledger. In PAPER mode — the only mode that has ever
+    #    produced a position here — it is empty by definition, so the
+    #    Overview reported "Open Positions 0" while the Trading page
+    #    listed eleven and Live Activity thirteen. Nothing was wrong with
+    #    the positions; the dashboard was reading the wrong book.
+    #    Both counts are returned now, and `open_positions` is the one
+    #    belonging to the mode actually in force.
+    #
+    # 2. `today_copies`, `today_skips` and `risk_events_today` had no
+    #    user filter while the wallet counts did, so one row on the same
+    #    card was scoped and the next was not. Every counter is scoped
+    #    now. Decisions carry `user_id` directly; risk events reach it
+    #    through their decision.
+    #
+    # `wallets_monitoring` is new and deliberate. `is_active` is a
+    # soft-delete flag, not a statement about monitoring: five wallets
+    # are active while four are MONITORING, so "Active Wallets 5"
+    # overstated what the listener is actually watching.
     counts = (await db.execute(
         text("""
             SELECT
-              (SELECT count(*) FROM tracked_wallets WHERE user_id = :uid)                        AS wallets_total,
-              (SELECT count(*) FROM tracked_wallets WHERE user_id = :uid AND is_active)          AS wallets_active,
-              (SELECT count(*) FROM user_positions  WHERE user_id = :uid AND is_open)            AS open_positions,
-              (SELECT count(*) FROM decisions       WHERE outcome = 'COPY' AND created_at >= :t) AS today_copies,
-              (SELECT count(*) FROM decisions       WHERE outcome = 'SKIP' AND created_at >= :t) AS today_skips,
-              (SELECT count(*) FROM risk_events     WHERE created_at >= :t)                      AS risk_events_today,
-              (SELECT count(*) FROM signals         WHERE detected_at >= :t)                     AS today_signals
+              (SELECT count(*) FROM tracked_wallets WHERE user_id = :uid)                         AS wallets_total,
+              (SELECT count(*) FROM tracked_wallets WHERE user_id = :uid AND is_active)           AS wallets_active,
+              (SELECT count(*) FROM tracked_wallets WHERE user_id = :uid
+                                                      AND status = 'MONITORING')                  AS wallets_monitoring,
+              (SELECT count(*) FROM user_positions  WHERE user_id = :uid AND is_open)             AS live_open_positions,
+              (SELECT count(*) FROM paper_positions WHERE user_id = :uid AND is_open)             AS paper_open_positions,
+              (SELECT count(*) FROM decisions       WHERE user_id = :uid
+                                                      AND outcome = 'COPY' AND created_at >= :t)  AS today_copies,
+              (SELECT count(*) FROM decisions       WHERE user_id = :uid
+                                                      AND outcome = 'SKIP' AND created_at >= :t)  AS today_skips,
+              (SELECT count(*) FROM risk_events WHERE user_id = :uid
+                                                  AND created_at >= :t)                           AS risk_events_today,
+              (SELECT count(*) FROM signals s
+                 WHERE s.detected_at >= :t
+                   AND EXISTS (SELECT 1 FROM tracked_wallets w
+                                WHERE w.id = s.wallet_id AND w.user_id = :uid))                   AS today_signals
         """),
         {"uid": DEFAULT_USER_ID, "t": today_start},
     )).mappings().one()
@@ -116,13 +148,26 @@ async def get_portfolio_overview(
             "not a feed, so a USD figure would be a guess presented as "
             "a measurement."
         ),
-        "open_positions": counts["open_positions"],
+        # The count for the ledger in force, so this agrees with the
+        # Trading page instead of contradicting it. Both are also
+        # returned by name, because "0 open" means something very
+        # different when it is the LIVE book that is empty.
+        "open_positions": (
+            counts["live_open_positions"] if state.trading_mode == "LIVE"
+            else counts["paper_open_positions"]
+        ),
+        "open_positions_ledger": primary["ledger"],
+        "paper_open_positions": counts["paper_open_positions"],
+        "live_open_positions": counts["live_open_positions"],
         "today_signals": counts["today_signals"],
         "today_trades": counts["today_copies"],
         "today_copies": counts["today_copies"],
         "today_skips": counts["today_skips"],
         "tracked_wallets": counts["wallets_total"],
         "active_wallets": counts["wallets_active"],
+        # What the listener is actually subscribed to. `active_wallets`
+        # counts the soft-delete flag and is the larger, weaker number.
+        "monitoring_wallets": counts["wallets_monitoring"],
         "risk_events_today": counts["risk_events_today"],
         "system_status": "ONLINE",
         "trading_mode": state.trading_mode,

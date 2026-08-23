@@ -78,6 +78,12 @@ class Claim:
     event_source: str
     raw_notification: Optional[dict]
     lease_expires_at: datetime
+    #: When the RECEIVE BOUNDARY first saw this event, not when a worker
+    #: got round to it. Carried through because the two can be far
+    #: apart — a durable observation survives a restart, so anything
+    #: derived from "now" at processing time describes the outage, not
+    #: the event. See `runner._begin_result`.
+    observed_at: Optional[datetime]
     #: True when this claim took the row from a worker whose lease
     #: expired, rather than from the queue.
     reclaimed: bool
@@ -121,6 +127,7 @@ _CLAIM_SQL = text("""
     )
     RETURNING id, claim_generation, attempts, wallet_id, wallet_address,
               signature, event_source, raw_notification, lease_expires_at,
+              detected_at,
               (claim_generation > 1) AS reclaimed
 """)
 
@@ -153,6 +160,7 @@ async def claim_next(
         event_source=row["event_source"],
         raw_notification=row["raw_notification"],
         lease_expires_at=row["lease_expires_at"],
+        observed_at=row["detected_at"],
         reclaimed=bool(row["reclaimed"]),
     )
 

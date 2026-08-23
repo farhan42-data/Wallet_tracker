@@ -265,6 +265,29 @@ async def cancel_pending_orders(db: AsyncSession = Depends(get_db)):
     }
 
 
+#: Why a position has no current value, in words the dashboard can show.
+#:
+#: The marker records a machine-readable `mark_quality` on every pass;
+#: these are the operator-facing readings of those codes. Kept next to
+#: the route that displays them rather than in the marker, because the
+#: marker's job is to record the fact and this is a presentation of it.
+_MARK_REASONS = {
+    "UNKNOWN_ROUTER_UNAVAILABLE": (
+        "No current price: the quote router could not be reached when "
+        "this position was last marked."
+    ),
+    "UNKNOWN_NO_ROUTE": (
+        "No current price: no swap route exists back to SOL for this "
+        "token, which usually means its liquidity is gone."
+    ),
+    "UNKNOWN_NO_QUANTITY": (
+        "No current price: the position has no recorded quantity to "
+        "value."
+    ),
+    "UNKNOWN": "This position has not been marked yet.",
+}
+
+
 @router.get("/positions")
 async def get_open_positions(db: AsyncSession = Depends(get_db)):
     """Open positions.
@@ -299,6 +322,24 @@ async def get_open_positions(db: AsyncSession = Depends(get_db)):
                 "unrealized_pnl_sol": p.unrealized_pnl_sol,
                 "mark_price_sol": p.mark_price_sol,
                 "mark_quality": p.mark_quality or "UNKNOWN",
+                # Current value, computed here rather than in the browser
+                # so "what is this worth" has one definition. NULL — never
+                # 0 — when the position could not be marked, with the
+                # reason travelling beside it: a zero here would read as
+                # "this position is worthless", which is a very different
+                # claim from "we could not get a quote".
+                "market_value_sol": (
+                    p.mark_price_sol * p.quantity
+                    if p.mark_price_sol is not None and p.quantity is not None
+                    else None
+                ),
+                "value_unavailable_reason": (
+                    None if p.mark_price_sol is not None
+                    else _MARK_REASONS.get(
+                        p.mark_quality or "UNKNOWN",
+                        "No mark is available for this position yet.",
+                    )
+                ),
                 "wallet_score_at_entry": p.wallet_score_at_entry,
                 "strategy_version": p.strategy_version,
                 "entry_time": p.entry_time.isoformat() if p.entry_time else None,
@@ -362,16 +403,46 @@ async def get_recent_decisions(
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
-    """Get recent COPY/SKIP decisions with their source signal context."""
+    """Recent COPY/SKIP decisions with full source-trade context.
+
+    This feeds the Overview's activity list, which previously had only
+    enough to say "wallet X bought token Y" — no date, no amount, no
+    price, no contract address, and no way to tell why one trade was
+    copied and another with the same score was not.
+
+    TWO TIMES, ALWAYS BOTH. `block_time` is when the trade happened on
+    Solana; `detected_at` is when we observed it. They are usually
+    seconds apart and occasionally far apart — a durable observation
+    survives a restart, so an event received on Monday can be processed
+    on Tuesday. Showing only one of them is what made a real whale sell
+    appear at a time the user knew nothing had happened.
+    """
+    from app.core.config import settings as _settings
+
     result = await db.execute(
         select(Decision, Signal)
         .join(Signal, Decision.signal_id == Signal.id)
+        .where(Decision.user_id == DEFAULT_USER_ID)
         .order_by(Decision.created_at.desc())
         .limit(limit)
     )
     rows = result.all()
 
     return {
+        # What COPY actually requires, sent alongside the rows so the UI
+        # explains the rule instead of showing a bare number. A reader
+        # seeing "71.3" next to both a COPY and a SKIP has no way to
+        # know the score cleared the bar in both cases and that risk
+        # vetoed the second one.
+        "min_copy_score": _settings.MIN_COPY_SCORE,
+        "score_bands": {
+            "copy": f">= {_settings.MIN_COPY_SCORE:g}",
+            "watch": (
+                f">= {_settings.MIN_COPY_SCORE * 0.8:g} and "
+                f"< {_settings.MIN_COPY_SCORE:g}"
+            ),
+            "skip": f"< {_settings.MIN_COPY_SCORE * 0.8:g}",
+        },
         "decisions": [
             {
                 "id": str(d.id),
@@ -386,9 +457,114 @@ async def get_recent_decisions(
                 "entry_deviation_pct": s.entry_deviation_pct,
                 "reasons": d.reasons,
                 "risk_verdict": d.risk_verdict.value if d.risk_verdict else None,
+                "risk_reasons": d.risk_reasons,
                 "created_at": d.created_at.isoformat() if d.created_at else None,
+
+                # ── The source trade, as it happened on chain ────────
+                "transaction_signature": s.transaction_signature,
+                "block_time": (
+                    s.source_block_time.isoformat()
+                    if s.source_block_time else None
+                ),
+                "detected_at": (
+                    s.detected_at.isoformat() if s.detected_at else None
+                ),
+                "detection_latency_ms": s.detection_latency_ms,
+                "source_entry_price_sol": s.source_entry_price_sol,
+                "source_quantity": s.source_quantity,
+                "source_value_usd": s.source_value_usd,
+                "market_cap_usd": s.market_cap_usd,
+                "liquidity_usd": s.liquidity_usd,
+
+                # ── What WE did about it ────────────────────────────
+                "approved_notional_sol": d.approved_notional_sol,
+                "binding_constraint": d.binding_constraint,
+                # The single sentence that decided it. A COPY score with
+                # a risk REJECT is a SKIP, and this is the reason why —
+                # the field the UI needs to stop the "same score,
+                # different outcome" confusion.
+                "deciding_reason": _deciding_reason(d),
             }
             for d, s in rows
         ],
         "total": len(rows),
     }
+
+
+def _deciding_reason(d) -> str:
+    """Why this decision came out the way it did, in one sentence.
+
+    The engine already records everything needed; it was spread across
+    `copy_score`, `risk_verdict`, `risk_reasons` and `reasons`, so the
+    dashboard showed a score and left the reader to guess. The order
+    below is the order the system actually applies:
+
+        1. risk VETO   — deterministic, and overrides a passing score
+        2. score band  — COPY / WATCH / SKIP against MIN_COPY_SCORE
+
+    Risk is checked first here because that is the one that surprises
+    people: a 71.3 that clears a threshold of 70 and is still skipped
+    looks broken until you can see the veto.
+    """
+    from app.core.config import settings as _settings
+
+    outcome = d.outcome.value if hasattr(d.outcome, "value") else d.outcome
+    verdict = d.risk_verdict.value if d.risk_verdict else None
+    score = d.copy_score
+    threshold = _settings.MIN_COPY_SCORE
+
+    if verdict == "REJECT":
+        reasons = d.risk_reasons or []
+        detail = reasons[0] if reasons else "a risk check failed"
+        if score is not None and score >= threshold:
+            return (
+                f"Score {score:g} cleared the copy threshold of "
+                f"{threshold:g}, but the risk engine vetoed it: {detail}"
+            )
+        return f"Risk vetoed this trade: {detail}"
+
+    if score is None:
+        return "No score was recorded for this decision."
+
+    # The stored outcome is what actually happened; the threshold is
+    # what is configured NOW. They can disagree on an older row — a
+    # decision recorded as COPY with a score of 68.9 against today's
+    # threshold of 70 was scored under a different configuration.
+    #
+    # So the comparison is MEASURED, never inferred from the outcome.
+    # Asserting "score 68.9 met the threshold of 70" because the row
+    # says COPY would put a plainly false sentence on the dashboard,
+    # which is worse than the bare number it replaced.
+    cleared = score >= threshold
+    watch_floor = threshold * 0.8
+
+    if outcome == "COPY":
+        if cleared:
+            return (
+                f"Score {score:g} met the copy threshold of "
+                f"{threshold:g} and every risk check passed."
+            )
+        return (
+            f"Copied at score {score:g}, which is below the current "
+            f"copy threshold of {threshold:g} — this decision was made "
+            f"under an earlier configuration. Risk checks passed."
+        )
+
+    if outcome == "WATCH":
+        return (
+            f"Score {score:g} is below the copy threshold of "
+            f"{threshold:g} but at or above the watch floor of "
+            f"{watch_floor:g}, so it was recorded and not traded."
+        )
+
+    if score >= watch_floor:
+        return (
+            f"Skipped at score {score:g}. Against the current "
+            f"threshold of {threshold:g} this would score as "
+            f"{'COPY' if cleared else 'WATCH'}, so the configuration "
+            f"has changed since this decision was made."
+        )
+    return (
+        f"Score {score:g} is below the watch floor of "
+        f"{watch_floor:g}, so it was skipped."
+    )

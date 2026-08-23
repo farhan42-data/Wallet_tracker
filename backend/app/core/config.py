@@ -335,7 +335,24 @@ class Settings(BaseSettings):
     SOLANA_DEVNET_RPC_URL: str = "https://api.devnet.solana.com"
 
     # --- Swap routing (Jupiter) ---
-    JUPITER_QUOTE_URL: str = "https://quote-api.jup.ag/v6"
+    #
+    # `quote-api.jup.ag/v6` was retired and no longer resolves — a
+    # request to it fails at the connection, not with an HTTP error.
+    # Everything that depends on a route quote failed silently-ish as a
+    # result: every open position marked `UNKNOWN_ROUTER_UNAVAILABLE`,
+    # so the dashboard showed no current value and no unrealised P&L on
+    # any of them, and the honest "could not be priced" note made that
+    # look like an intentional limitation rather than a dead URL.
+    #
+    # Verified directly against a real held token
+    # (6ZoSxWMinhAyTsPiCu119G71QoCaHZKAANxpnYWrpump): the old host
+    # returns no connection at all, the current one returns a routed
+    # quote.
+    #
+    # The client appends `/quote` and `/swap`, and both exist under this
+    # base, so this one value fixes marking AND live swap building. The
+    # response shape is unchanged, so nothing downstream had to move.
+    JUPITER_QUOTE_URL: str = "https://lite-api.jup.ag/swap/v1"
     #: Slippage we authorise on a swap, in basis points. Distinct from
     #: MAX_SLIPPAGE_BPS, which is the risk engine's VETO ceiling on
     #: *estimated* slippage. This one is a value we hand to the router,

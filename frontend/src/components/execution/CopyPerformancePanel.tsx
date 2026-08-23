@@ -223,11 +223,38 @@ export function CopyPerformancePanel() {
       </div>
 
       {/* Execution outcomes. UNKNOWN gets its own tile deliberately —
-          it is not a failure, and it may be an unrecorded position. */}
+          it is not a failure, and it may be an unrecorded position.
+
+          THESE COUNT LIVE BROADCASTS ONLY, and the heading now says so.
+          They are sourced from the `executions` table, which records
+          the lifecycle of a real transaction: signed, sent, confirmed
+          or not. A PAPER fill has no such lifecycle — nothing is
+          broadcast, nothing can fail — so it writes a `paper_orders`
+          row and never appears here.
+
+          All five reading zero was therefore correct and not a broken
+          counter: no live trade has ever been submitted. Unlabelled,
+          next to a populated PAPER panel, it read as a fault. */}
       <div className="mt-4">
         <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-          Execution outcomes
+          Execution outcomes{" "}
+          <span className="font-normal normal-case text-[var(--text-muted)]">
+            — live broadcasts only
+          </span>
         </h4>
+        <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+          {paper.closed_positions || paper.open_positions ? (
+            <>
+              Zero here is expected while trading is simulated: paper fills
+              are recorded as orders, not broadcasts. Paper activity is in
+              the panel above.
+            </>
+          ) : (
+            <>
+              Counts real transactions signed and sent on chain.
+            </>
+          )}
+        </p>
         <div className="mt-2 grid grid-cols-2 gap-2 lg:grid-cols-5">
           <Stat label="Attempted" value={String(executions.attempted)} />
           <Stat

@@ -21,6 +21,27 @@ import { LIVE_MS, STEADY_MS } from "@/lib/swr";
 
 const MODES = ["OFF", "PAPER", "SHADOW", "LIVE"] as const;
 
+/** What each mode actually does, from the backend's own rules.
+ *
+ * SHADOW is the one nobody could describe. It is NOT "paper without
+ * saving" in some vague sense — `portfolio_mutation_allowed()` blocks
+ * exactly one thing in SHADOW: writing to the simulated book. Signals,
+ * decisions, scores, risk verdicts and trade intents are all produced
+ * and stored, identically to PAPER. Only `paper_orders` and
+ * `paper_positions` are withheld.
+ *
+ * So SHADOW answers "what WOULD this system do?" without accumulating a
+ * simulated portfolio whose P&L you then have to mentally discount.
+ */
+const MODE_DESCRIPTIONS: Record<string, string> = {
+  OFF: "Wallets are still watched and trades still recorded, but no decision chain runs and nothing is copied.",
+  PAPER:
+    "Full simulation. A source BUY opens a simulated position at a modelled fill; a source SELL closes it. Keeps a book with P&L. No real money.",
+  SHADOW:
+    "Decisions only. Scores, risk verdicts and trade intents are produced and stored exactly as in PAPER, but NO simulated order or position is written — so you can see what it would do without building a simulated portfolio.",
+  LIVE: "Real transactions signed by the delegated wallet and broadcast to Solana. Real money.",
+};
+
 export default function TradingPage() {
   const {
     data: state,
@@ -228,6 +249,15 @@ export default function TradingPage() {
           })}
         </div>
 
+        {/* What the selected mode does. SHADOW in particular was
+            impossible to distinguish from PAPER in the UI. */}
+        {state?.mode && MODE_DESCRIPTIONS[state.mode] && (
+          <p className="mt-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/40 px-3 py-2 text-xs text-[var(--text-secondary)]">
+            <span className="font-semibold">{state.mode}:</span>{" "}
+            {MODE_DESCRIPTIONS[state.mode]}
+          </p>
+        )}
+
         {state && state.blocking_reasons.length > 0 && (
           <ul className="mt-4 space-y-1">
             {state.blocking_reasons.map((r) => (
@@ -307,21 +337,79 @@ export default function TradingPage() {
                 </tr>
               </thead>
               <tbody>
+                {/* Field names must match the API exactly.
+                    This table read `entry_price_usd`, `entry_value_usd`,
+                    `return_pct` and `is_paper` — none of which the
+                    endpoint returns. The three values rendered "—", and
+                    `is_paper` being undefined made every row fall to the
+                    false branch and label a PAPER position "LIVE", on a
+                    deployment where live execution has never run.
+                    The API sends `entry_price_sol`, `market_value_sol`,
+                    `unrealized_pnl_sol` and an explicit `mode`. */}
                 {positions.positions.map((p) => {
                   const row = p as Record<string, string | number | boolean | null>;
+                  const pnl = row.unrealized_pnl_sol;
+                  const hasPnl = typeof pnl === "number";
                   return (
                     <tr
                       key={String(row.id)}
                       className="border-b border-[var(--border-color)]/50"
                     >
-                      <td className="py-2 font-mono text-xs">
-                        {String(row.token_symbol ?? row.token_address).slice(0, 12)}
+                      <td className="py-2">
+                        <div className="font-medium">
+                          {row.token_symbol
+                            ? String(row.token_symbol)
+                            : "unknown symbol"}
+                        </div>
+                        <div
+                          className="font-mono text-[11px] text-[var(--text-muted)]"
+                          title={String(row.token_address)}
+                        >
+                          {String(row.token_address).slice(0, 8)}…
+                          {String(row.token_address).slice(-6)}
+                        </div>
                       </td>
-                      <td className="py-2">{String(row.entry_price_usd ?? "—")}</td>
-                      <td className="py-2">{String(row.entry_value_usd ?? "—")}</td>
-                      <td className="py-2">{String(row.return_pct ?? "—")}</td>
+                      <td className="py-2 font-mono text-xs">
+                        {typeof row.entry_price_sol === "number"
+                          ? `${row.entry_price_sol.toFixed(9)} SOL`
+                          : "—"}
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          {typeof row.notional_sol === "number"
+                            ? `${row.notional_sol.toFixed(4)} SOL in`
+                            : ""}
+                        </div>
+                      </td>
+                      {/* Unmarked shows WHY, never a fabricated 0. */}
+                      <td className="py-2 font-mono text-xs">
+                        {typeof row.market_value_sol === "number" ? (
+                          `${row.market_value_sol.toFixed(6)} SOL`
+                        ) : (
+                          <span
+                            className="text-[var(--text-muted)]"
+                            title={String(row.value_unavailable_reason ?? "")}
+                          >
+                            unpriced
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className={cn(
+                          "py-2 font-mono text-xs",
+                          hasPnl && (pnl as number) >= 0
+                            ? "text-[var(--accent-green)]"
+                            : hasPnl
+                              ? "text-[var(--accent-red)]"
+                              : "text-[var(--text-muted)]"
+                        )}
+                      >
+                        {hasPnl
+                          ? `${(pnl as number) >= 0 ? "+" : ""}${(pnl as number).toFixed(6)} SOL`
+                          : "—"}
+                      </td>
                       <td className="py-2 text-xs">
-                        {row.is_paper ? "PAPER" : "LIVE"}
+                        <span className="rounded bg-[var(--bg-tertiary)] px-1.5 py-0.5">
+                          {String(row.mode ?? "PAPER")}
+                        </span>
                       </td>
                     </tr>
                   );

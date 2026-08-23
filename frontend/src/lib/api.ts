@@ -215,6 +215,21 @@ export const cancelPending = () =>
 // ── Portfolio ───────────────────────────────────────────────────────
 
 export interface PortfolioOverview {
+  // ── SOL is the real currency of this API ──────────────────────────
+  //
+  // The USD fields below are permanently null by design and say so in
+  // `equity_unavailable_reason`. These SOL fields carry the actual
+  // figures and belong to the ledger named in `ledger`.
+  ledger: string;
+  realized_pnl_sol: number | null;
+  unrealized_pnl_sol: number | null;
+  total_pnl_sol: number | null;
+  invested_sol: number | null;
+  portfolio_value_sol: number | null;
+  win_rate: number | null;
+  unmarked_positions: number | null;
+  pnl_notes: string[];
+
   total_equity_usd: number | null;
   daily_pnl_usd: number | null;
   total_pnl_usd: number | null;
@@ -222,13 +237,20 @@ export interface PortfolioOverview {
   exposure_pct: number | null;
   equity_available: boolean;
   equity_unavailable_reason: string;
+  /** Positions in the ledger currently in force — see `open_positions_ledger`. */
   open_positions: number;
+  open_positions_ledger: string;
+  paper_open_positions: number;
+  live_open_positions: number;
   today_signals: number;
   today_trades: number;
   today_copies: number;
   today_skips: number;
   tracked_wallets: number;
+  /** Soft-delete flag count. Not the same as being monitored. */
   active_wallets: number;
+  /** Wallets the listener is actually subscribed to. */
+  monitoring_wallets: number;
   risk_events_today: number;
   system_status: string;
   trading_mode: string;
@@ -339,10 +361,26 @@ export const removeAllNonEvidenceWallets = (purge = false) =>
     { method: "POST" }
   );
 
-export const addTrackedWallet = (address: string, label?: string) =>
+/** Add a wallet to track.
+ *
+ * `monitorImmediately` decides WHEN the listener starts watching for new
+ * trades, not whether it ever does. Left false, the wallet is created
+ * INGESTING, the historical backfill runs, and the backend promotes it
+ * to MONITORING when that finishes — so it gets watched either way. Set
+ * true, it is MONITORING from creation and history loads in parallel.
+ */
+export const addTrackedWallet = (
+  address: string,
+  label?: string,
+  monitorImmediately = false
+) =>
   fetchAPI<TrackedWallet>("/api/wallets", {
     method: "POST",
-    body: JSON.stringify({ address, label: label || null }),
+    body: JSON.stringify({
+      address,
+      label: label || null,
+      monitor_immediately: monitorImmediately,
+    }),
   });
 
 export const getWalletDetail = (walletId: string) =>
@@ -399,13 +437,35 @@ export interface DecisionRow {
   entry_deviation_pct: number | null;
   reasons: string[] | null;
   risk_verdict: string | null;
+  risk_reasons: string[] | null;
   created_at: string | null;
+
+  /** When the trade happened ON CHAIN. The authoritative time. */
+  block_time: string | null;
+  /** When we observed it. Usually seconds after `block_time`. */
+  detected_at: string | null;
+  detection_latency_ms: number | null;
+  transaction_signature: string | null;
+  source_entry_price_sol: number | null;
+  source_quantity: number | null;
+  source_value_usd: number | null;
+  market_cap_usd: number | null;
+  liquidity_usd: number | null;
+  approved_notional_sol: number | null;
+  binding_constraint: string | null;
+  /** One sentence explaining why this outcome, threshold included. */
+  deciding_reason: string | null;
+}
+
+export interface DecisionsResponse {
+  decisions: DecisionRow[];
+  total: number;
+  min_copy_score: number;
+  score_bands: { copy: string; watch: string; skip: string };
 }
 
 export const getRecentDecisions = (limit = 50) =>
-  fetchAPI<{ decisions: DecisionRow[]; total: number }>(
-    `/api/trading/decisions?limit=${limit}`
-  );
+  fetchAPI<DecisionsResponse>(`/api/trading/decisions?limit=${limit}`);
 
 // ── Backtests ───────────────────────────────────────────────────────
 

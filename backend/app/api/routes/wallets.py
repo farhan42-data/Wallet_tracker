@@ -74,6 +74,39 @@ class AddWalletRequest(BaseModel):
     address: str = Field(..., min_length=32, max_length=44, description="Solana wallet address")
     label: Optional[str] = Field(None, max_length=128)
 
+    #: Watch for NEW trades starting now, instead of after the history
+    #: backfill finishes.
+    #:
+    #: WHAT THIS ACTUALLY CHANGES, AND WHAT IT DOES NOT
+    #:
+    #: The listener subscribes exactly those wallets whose status is
+    #: MONITORING, and the reconciler converges on that every 30s. A new
+    #: wallet is created INGESTING, and `status_after_ingestion()`
+    #: promotes it to MONITORING when the backfill completes — so future
+    #: trades ARE picked up automatically either way. The only question
+    #: is whether the gap between "added" and "watched" is zero or the
+    #: length of the backfill, which for a busy wallet is minutes.
+    #:
+    #: Setting this true starts the subscription immediately and lets
+    #: history load in parallel. Ingestion still runs and still finishes;
+    #: nothing is skipped.
+    #:
+    #: The trade-off is real and belongs to the user: a wallet monitored
+    #: before its history is analysed has no score yet, so the decision
+    #: engine returns WATCH rather than COPY for its early trades — the
+    #: system sees them and records them, but will not copy on evidence
+    #: it does not have. Waiting means the first copyable trade may be
+    #: missed; not waiting means the first few trades are observed but
+    #: not acted on. Neither is wrong.
+    monitor_immediately: bool = Field(
+        False,
+        description=(
+            "Subscribe to this wallet's new trades immediately, with "
+            "history loading in parallel. Default waits for the "
+            "historical backfill to finish first."
+        ),
+    )
+
 
 class WalletResponse(BaseModel):
     id: str
@@ -278,7 +311,22 @@ async def _start_ingestion(db: AsyncSession, wallet, *, requested_by: str):
             ),
         )
     if request.accepted:
-        wallet.status = WalletStatus.INGESTING
+        # NEVER DEMOTE A WATCHED WALLET.
+        #
+        # This assignment is right for the normal case — ingestion was
+        # accepted, so INGESTING is the truth — but it must not pull a
+        # MONITORING wallet back out of the listener's subscription set.
+        # Two callers reach here with one already monitoring: adding a
+        # wallet with `monitor_immediately`, and re-running ingestion on
+        # a wallet that has been watched for weeks. In both, silently
+        # setting INGESTING would unsubscribe it at the next reconciler
+        # pass and stop detecting its trades — the exact failure the
+        # status/subscription invariant exists to prevent.
+        #
+        # Ingestion state is tracked by the job row, not by this column,
+        # so nothing is lost by leaving the status alone here.
+        if wallet.status != WalletStatus.MONITORING:
+            wallet.status = WalletStatus.INGESTING
         wallet.last_ingestion_error = None
     return request
 
@@ -541,11 +589,18 @@ async def add_tracked_wallet(
         await db.flush()
 
     # Create wallet
+    # MONITORING is what the listener subscribes, so choosing it here is
+    # what makes "watch from now" mean anything. Ingestion is started
+    # either way immediately below — this only decides whether the
+    # subscription waits for it.
     wallet = TrackedWallet(
         user_id=DEFAULT_USER_ID,
         address=address,
         label=req.label,
-        status=WalletStatus.INGESTING,
+        status=(
+            WalletStatus.MONITORING if req.monitor_immediately
+            else WalletStatus.INGESTING
+        ),
         is_active=True,
         history_ingested=False,
         total_transactions=0,

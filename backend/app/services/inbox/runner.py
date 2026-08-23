@@ -205,10 +205,30 @@ def _begin_result(claim: Claim):
     """
     from app.services.observability.trace import EventTrace, new_correlation_id
 
+    # DETECTION TIME IS WHEN WE SAW IT, NOT WHEN WE GOT TO IT.
+    #
+    # This was `datetime.now()`, which is the moment a worker claimed
+    # the observation — and a durable observation can wait. Observed on
+    # a real event: block time 15:13:19, received by the listener 36
+    # seconds later at 15:13:55, and processed at 16:51 THE NEXT DAY
+    # because the backend was stopped in between. The inbox did exactly
+    # its job; the timestamp did not.
+    #
+    # Everything downstream inherited the wrong instant. `Signal.
+    # detected_at` claimed the trade was seen a day after it happened,
+    # the dashboard showed that as the event time — which is why a real
+    # whale sell appeared at a time the user knew nothing had happened —
+    # and `detection_latency_ms` came out at 92,289,909ms, measuring how
+    # long the process was down rather than how fast we detect.
+    #
+    # `observed_at` comes from `event_observations.detected_at`, written
+    # by the receive boundary at the instant the notification arrived.
+    # Falls back to now() only if it is somehow absent, which is the old
+    # behaviour and no worse than it was.
     result = LiveEventResult(
         signature=claim.signature,
         wallet_address=claim.wallet_address,
-        detected_at=datetime.now(timezone.utc),
+        detected_at=claim.observed_at or datetime.now(timezone.utc),
     )
     trace = EventTrace(
         correlation_id=new_correlation_id(),
