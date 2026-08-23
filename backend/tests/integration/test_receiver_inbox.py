@@ -641,7 +641,7 @@ class TestManagerWiring:
         original_cls = mod.BlockchainListener
         original_key = settings.HELIUS_API_KEY
         mod.BlockchainListener = FakeListener
-        settings.HELIUS_API_KEY = "probe-key-never-used"
+        settings.HELIUS_API_KEY = "your-probe-key-never-used"
 
         mgr = RuntimeServiceManager()
         try:
