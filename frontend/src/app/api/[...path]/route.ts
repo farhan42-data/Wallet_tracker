@@ -54,6 +54,31 @@ export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 /**
+ * Serverless execution ceiling, in seconds.
+ *
+ * Set because the default is too tight for this backend once it is not
+ * on localhost. Measured against the real database (Supabase, Tokyo,
+ * roughly 1s per round trip):
+ *
+ *     /api/health                 0.02s
+ *     /api/trading/positions      1.39s
+ *     /api/activity/summary       2.47s
+ *     /api/portfolio/overview     3.62s
+ *     /api/activity?limit=25      4.86s
+ *
+ * Those are LOCAL figures — a hosted deployment adds the hop from the
+ * serverless region to the backend on top. The slowest read is already
+ * within a small factor of a 10s platform default, and a proxy that is
+ * killed mid-flight surfaces to the dashboard as "cannot reach the
+ * backend", which points the reader at the wrong problem entirely.
+ *
+ * 30s is a ceiling, not a target: a request that takes 30s is broken
+ * and should be fixed at the query. It exists so a slow read fails as a
+ * slow read rather than as a fabricated connectivity error.
+ */
+export const maxDuration = 30;
+
+/**
  * Where the backend lives, as THIS SERVER must address it.
  *
  * Deliberately not a `NEXT_PUBLIC_*` name: this value is resolved in
