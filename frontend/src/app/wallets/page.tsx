@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import useSWR from "swr";
 import {
   ApiError,
@@ -14,6 +14,7 @@ import {
 import { getResearchPopulation } from "@/lib/api";
 import { cn, shortenAddress, formatPct, pnlColor, formatSOL } from "@/lib/utils";
 import { LIVE_MS, SLOW_MS } from "@/lib/swr";
+import { WalletHoldingsPanel } from "@/components/wallets/WalletHoldingsPanel";
 
 /** Base58 alphabet — Solana addresses exclude 0, O, I, l. */
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]+$/;
@@ -296,6 +297,10 @@ export default function WalletsPage() {
     (population?.wallets ?? []).map((d) => [d.wallet_address, d])
   );
 
+  // Which wallet's holdings panel is open. One at a time: each open
+  // panel is a live poll against the chain, so expanding several would
+  // multiply RPC calls for rows nobody is reading.
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ kind: "ok" | "err"; msg: string } | null>(
@@ -464,14 +469,22 @@ export default function WalletsPage() {
             </thead>
             <tbody>
               {wallets.map((w) => (
+                <Fragment key={w.id}>
                 <tr
-                  key={w.id}
                   className="border-b border-[var(--border-color)]/50 last:border-0"
                 >
                   <td className="px-4 py-3">
-                    <div className="font-mono text-xs text-[var(--text-primary)]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedId(expandedId === w.id ? null : w.id)
+                      }
+                      className="text-left font-mono text-xs text-[var(--text-primary)] hover:text-[var(--accent-blue)]"
+                      title="Show what this wallet holds right now"
+                    >
+                      {expandedId === w.id ? "▾ " : "▸ "}
                       {shortenAddress(w.address)}
-                    </div>
+                    </button>
                     {w.label && (
                       <div className="text-xs text-[var(--text-muted)]">
                         {w.label}
@@ -669,6 +682,14 @@ export default function WalletsPage() {
                     </div>
                   </td>
                 </tr>
+                {expandedId === w.id && (
+                  <tr className="border-b border-[var(--border-color)]/50">
+                    <td colSpan={12} className="bg-[var(--bg-tertiary)]/30 px-4 py-4">
+                      <WalletHoldingsPanel walletId={w.id} />
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
             </tbody>
           </table>

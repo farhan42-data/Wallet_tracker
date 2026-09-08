@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import useSWR from "swr";
+import { LIVE_MS } from "@/lib/swr";
 import {
   ApiError,
   TradingState,
@@ -14,7 +15,9 @@ export function TopBar() {
   const { data: state, error, mutate } = useSWR<TradingState>(
     "trading-state",
     getTradingState,
-    { refreshInterval: 5000 }
+    // Trading mode and emergency stop: the two things a user must never
+    // see a stale value of. LIVE tier, like the trading page itself.
+    { refreshInterval: LIVE_MS }
   );
 
   const [confirming, setConfirming] = useState(false);

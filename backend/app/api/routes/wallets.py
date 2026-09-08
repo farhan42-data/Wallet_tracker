@@ -824,6 +824,120 @@ async def trigger_ingestion(
     }
 
 
+@router.get("/{wallet_id}/holdings")
+async def get_wallet_holdings(
+    wallet_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """What this tracked wallet HOLDS, from the chain and from our books.
+
+    The dashboard could say what a monitored wallet had traded and not
+    what it currently owns. Both are returned here, separately, because
+    they answer different questions and can legitimately disagree:
+
+      `chain`     token accounts read live from mainnet. What the wallet
+                  demonstrably owns right now. Cannot be stale, but says
+                  nothing about entry price or profit.
+
+      `positions` open trades reconstructed from parsed swaps. Carries
+                  entry price, size and cost — the things the chain does
+                  not record — but only sees swaps we could decode, so
+                  it can miss a transfer in, an airdrop, or a venue the
+                  parser does not handle.
+
+    They are NOT reconciled into one number. A single "holdings" figure
+    that silently preferred one source would be wrong in a way nobody
+    could see; two labelled sources let a reader spot the disagreement,
+    which is itself the useful signal.
+    """
+    try:
+        wid = uuid.UUID(wallet_id)
+    except ValueError:
+        raise HTTPException(400, "Invalid wallet ID format")
+
+    wallet = (await db.execute(
+        select(TrackedWallet).where(TrackedWallet.id == wid)
+    )).scalar_one_or_none()
+    if wallet is None:
+        raise HTTPException(404, "Wallet not found")
+
+    from app.services.wallets.holdings import fetch_holdings
+
+    chain = await fetch_holdings(wallet.address)
+
+    open_rows = (await db.execute(
+        select(WalletTrade)
+        .where(WalletTrade.wallet_id == wid, WalletTrade.is_open == True)
+        .order_by(WalletTrade.entry_time.desc())
+        .limit(100)
+    )).scalars().all()
+
+    closed_rows = (await db.execute(
+        select(WalletTrade)
+        .where(WalletTrade.wallet_id == wid, WalletTrade.is_open == False)
+        .order_by(WalletTrade.exit_time.desc())
+        .limit(25)
+    )).scalars().all()
+
+    closed_total = (await db.execute(
+        select(func.count()).select_from(WalletTrade)
+        .where(WalletTrade.wallet_id == wid, WalletTrade.is_open == False)
+    )).scalar() or 0
+
+    # Which reconstructed positions the chain still shows a balance for.
+    # A position we think is open but which the wallet no longer holds
+    # means the exit was missed — worth surfacing rather than hiding.
+    held_mints = {t.mint for t in chain.tokens}
+
+    return {
+        "wallet_id": str(wallet.id),
+        "address": wallet.address,
+        "status": (
+            wallet.status.value
+            if isinstance(wallet.status, WalletStatus) else wallet.status
+        ),
+        "chain": chain.as_dict(),
+        "open_positions": [
+            {
+                "token_address": t.token_address,
+                "token_symbol": t.token_symbol,
+                "entry_time": (
+                    t.entry_time.isoformat() if t.entry_time else None
+                ),
+                "entry_price_sol": t.entry_price_sol,
+                "entry_amount": t.entry_amount,
+                "entry_value_sol": t.entry_value_sol,
+                "market_cap_at_entry": t.market_cap_at_entry,
+                # Whether the chain agrees this is still held. None when
+                # the chain read failed — absence of evidence, not
+                # evidence of absence.
+                "still_held_on_chain": (
+                    None if chain.error else t.token_address in held_mints
+                ),
+            }
+            for t in open_rows
+        ],
+        "open_count": len(open_rows),
+        "recent_closed": [
+            {
+                "token_address": t.token_address,
+                "token_symbol": t.token_symbol,
+                "entry_time": (
+                    t.entry_time.isoformat() if t.entry_time else None
+                ),
+                "exit_time": t.exit_time.isoformat() if t.exit_time else None,
+                "entry_value_sol": t.entry_value_sol,
+                "exit_value_sol": t.exit_value_sol,
+                "realized_pnl_sol": t.realized_pnl_sol,
+                "return_pct": t.return_pct,
+                "hold_duration_seconds": t.hold_duration_seconds,
+            }
+            for t in closed_rows
+        ],
+        "closed_total": closed_total,
+    }
+
+
 @router.get("/{wallet_id}/job")
 async def get_wallet_job_status(
     wallet_id: str, db: AsyncSession = Depends(get_db)

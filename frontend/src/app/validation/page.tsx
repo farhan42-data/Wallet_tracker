@@ -13,6 +13,7 @@
 
 import { useState } from "react";
 import useSWR from "swr";
+import { STEADY_MS } from "@/lib/swr";
 import {
   getValidations,
   getValidation,
@@ -79,9 +80,20 @@ export default function ValidationPage() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // The LIST polls; the per-run documents below do not.
+  //
+  // A validation run is started here and finishes minutes later in a
+  // worker, so without this the page sat on a stale list and the user
+  // had to reload to discover their own run had completed. Once a run
+  // IS complete its documents are immutable — folds, tails and the
+  // superiority test never change for a given id — so re-fetching them
+  // on a timer would spend requests to receive identical bytes.
+  // Polling the list is what surfaces a new or finished run; the
+  // documents then load once, keyed by that id.
   const { data: list, mutate: refetchList } = useSWR(
     "validations",
-    getValidations
+    getValidations,
+    { refreshInterval: STEADY_MS }
   );
 
   const latestId = list?.experiments?.[0]?.id ?? null;

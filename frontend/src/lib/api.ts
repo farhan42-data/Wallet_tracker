@@ -383,6 +383,55 @@ export const addTrackedWallet = (
     }),
   });
 
+/** What a tracked wallet holds — chain truth and our reconstruction. */
+export interface WalletChainHoldings {
+  address: string;
+  sol_balance: number | null;
+  /** null when the chain read failed — not zero, which would mean empty. */
+  token_count: number | null;
+  tokens: { mint: string; amount: number; decimals: number }[];
+  fetched_at: string | null;
+  error: string | null;
+}
+
+export interface WalletOpenPosition {
+  token_address: string;
+  token_symbol: string | null;
+  entry_time: string | null;
+  entry_price_sol: number | null;
+  entry_amount: number | null;
+  entry_value_sol: number | null;
+  market_cap_at_entry: number | null;
+  /** null when the chain could not be read. */
+  still_held_on_chain: boolean | null;
+}
+
+export interface WalletClosedTrade {
+  token_address: string;
+  token_symbol: string | null;
+  entry_time: string | null;
+  exit_time: string | null;
+  entry_value_sol: number | null;
+  exit_value_sol: number | null;
+  realized_pnl_sol: number | null;
+  return_pct: number | null;
+  hold_duration_seconds: number | null;
+}
+
+export interface WalletHoldings {
+  wallet_id: string;
+  address: string;
+  status: string;
+  chain: WalletChainHoldings;
+  open_positions: WalletOpenPosition[];
+  open_count: number;
+  recent_closed: WalletClosedTrade[];
+  closed_total: number;
+}
+
+export const getWalletHoldings = (walletId: string) =>
+  fetchAPI<WalletHoldings>(`/api/wallets/${walletId}/holdings`);
+
 export const getWalletDetail = (walletId: string) =>
   fetchAPI<{
     wallet: TrackedWallet;

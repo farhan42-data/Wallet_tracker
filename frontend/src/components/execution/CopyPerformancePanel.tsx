@@ -21,6 +21,7 @@
  */
 
 import useSWR from "swr";
+import { STEADY_MS } from "@/lib/swr";
 import { ApiError, CopyTradingPnL, LedgerPnL, fetcher } from "@/lib/api";
 
 function sol(v: number | null | undefined, dp = 4): string {
@@ -183,7 +184,8 @@ export function CopyPerformancePanel() {
   const { data, error } = useSWR<{ pnl: CopyTradingPnL }>(
     "/api/portfolio/overview",
     fetcher,
-    { refreshInterval: 15000 }
+    // Aggregated P&L across both ledgers — moves on a fill, not faster.
+    { refreshInterval: STEADY_MS }
   );
 
   if (error) {

@@ -13,6 +13,7 @@
 
 import { useState } from "react";
 import useSWR from "swr";
+import { STEADY_MS, SLOW_MS } from "@/lib/swr";
 import {
   getResearchRuns,
   getResearchRun,
@@ -92,7 +93,10 @@ export default function TailResearchPage() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const { data: list, mutate } = useSWR("research-runs", getResearchRuns);
+  const { data: list, mutate } = useSWR("research-runs", getResearchRuns, {
+    // A run started elsewhere should appear without a manual reload.
+    refreshInterval: STEADY_MS,
+  });
   const id: string | null = list?.experiments?.[0]?.id ?? null;
 
   const { data: run } = useSWR(id ? ["r", id] : null, () =>

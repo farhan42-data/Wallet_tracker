@@ -16,7 +16,7 @@ import {
   getTrackedWallets,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { STEADY_MS } from "@/lib/swr";
+import { SLOW_MS, STEADY_MS } from "@/lib/swr";
 
 const POLL_INTERVAL_MS = 2000;
 const POLL_TIMEOUT_MS = 30 * 60 * 1000; // §12
@@ -59,7 +59,10 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: str
 }
 
 export default function ResearchPage() {
-  const { data: walletData } = useSWR("wallets-for-research", getTrackedWallets);
+  const { data: walletData } = useSWR("wallets-for-research", getTrackedWallets, {
+    // A wallet added on another tab must show up here as a choice.
+    refreshInterval: SLOW_MS,
+  });
   const { data: previousRuns, mutate: refreshRuns } = useSWR<{
     backtests: BacktestRow[];
     total: number;
