@@ -29,8 +29,12 @@ const config: Config = {
         },
       },
       fontFamily: {
-        sans: ["Inter", "system-ui", "sans-serif"],
-        mono: ["JetBrains Mono", "Fira Code", "monospace"],
+        // Point at the CSS variables `next/font` defines in layout.tsx.
+        // Naming the family directly (the previous "Inter") only works
+        // if something separately loads it — nothing did, so every
+        // screen fell through to system-ui.
+        sans: ["var(--font-sans)", "Inter", "system-ui", "sans-serif"],
+        mono: ["var(--font-mono)", "JetBrains Mono", "ui-monospace", "monospace"],
       },
     },
   },

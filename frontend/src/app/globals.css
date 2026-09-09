@@ -2,94 +2,264 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ─────────────────────────────────────────────────────────────────
+   THEME
+   ─────────────────────────────────────────────────────────────────
+
+   Every colour in this application is one of these tokens, so the
+   entire look is defined here and nowhere else. That is why this
+   restyle touched no component logic: a trading dashboard is the last
+   place to be hand-editing colours across fifty files.
+
+   The palette is measured from fomo.family rather than eyeballed —
+   background rgb(6,5,16), card rgb(18,17,26), border rgba(203,208,235,
+   .1), primary #606AF7, text #F7F7F7. Its character comes from three
+   things worth naming, because they are easy to lose in a later edit:
+
+     1. The dark is not neutral. #060510 is near-black with a violet
+        cast. Against it, an indigo accent reads as part of the surface
+        rather than painted on top of it.
+     2. Borders are LIGHT at low alpha, not dark. A pale 10% border
+        catches an edge the way a lit surface does; a darker-than-
+        background border just carves a groove.
+     3. Headings are medium weight with tight negative tracking, not
+        bold. Bold plus dark reads heavy; 500 at -0.03em reads
+        deliberate.
+   ───────────────────────────────────────────────────────────────── */
+
 :root {
-  --bg-primary: #0a0a0f;
-  --bg-secondary: #12121a;
-  --bg-tertiary: #1a1a25;
-  --bg-card: #15151f;
-  --text-primary: #e8e8ed;
-  --text-secondary: #a0a0b0;
-  --text-muted: #606070;
-  --accent-green: #00d68f;
-  --accent-red: #ff4d6a;
-  --accent-yellow: #ffb547;
-  --accent-blue: #3b82f6;
-  --accent-purple: #a855f7;
-  --border-color: #2a2a3a;
+  --bg-primary: #060510;
+  --bg-secondary: #0c0b16;
+  --bg-tertiary: #17161f;
+  --bg-card: #12111a;
+
+  /* Slightly transparent, so the ambient glow below shows through a
+     card instead of being occluded by it. */
+  --bg-glass: rgba(18, 17, 26, 0.72);
+
+  --text-primary: #f7f7f7;
+  --text-secondary: #a5a6b8;
+  --text-muted: #6b6c80;
+
+  /* `--accent-blue` is the product's primary action colour and is used
+     that way throughout. It is fomo's indigo, kept under the existing
+     name so no component had to be renamed to adopt it. */
+  --accent-blue: #606af7;
+  --accent-purple: #9b7cf8;
+  --accent-green: #2ee6a8;
+  --accent-red: #ff5470;
+  --accent-yellow: #ffc043;
+
+  --border-color: rgba(203, 208, 235, 0.1);
+  --border-strong: rgba(203, 208, 235, 0.18);
+
+  --radius-card: 18px;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4),
+    0 8px 24px -12px rgba(0, 0, 0, 0.6);
 }
 
-/* Light theme override */
+/* Light theme. Retained because the toggle exists; the same structural
+   rules apply, inverted — borders go dark-at-low-alpha because the
+   surface is now the lit thing. */
 [data-theme="light"] {
-  --bg-primary: #f8f9fc;
+  --bg-primary: #f7f8fc;
   --bg-secondary: #ffffff;
-  --bg-tertiary: #f0f1f5;
+  --bg-tertiary: #eef0f6;
   --bg-card: #ffffff;
-  --text-primary: #1a1a2e;
-  --text-secondary: #4a4a5a;
-  --text-muted: #8a8a9a;
-  --accent-green: #00b876;
-  --accent-red: #e03e52;
-  --accent-yellow: #e09f3d;
-  --accent-blue: #2563eb;
-  --accent-purple: #9333ea;
-  --border-color: #e0e0e8;
+  --bg-glass: rgba(255, 255, 255, 0.75);
+  --text-primary: #12111a;
+  --text-secondary: #4a4b5c;
+  --text-muted: #82849a;
+  --accent-blue: #4b55e0;
+  --accent-purple: #7c4ddb;
+  --accent-green: #00a874;
+  --accent-red: #e0344f;
+  --accent-yellow: #c98a10;
+  --border-color: rgba(18, 17, 26, 0.1);
+  --border-strong: rgba(18, 17, 26, 0.16);
+  --shadow-card: 0 1px 2px rgba(18, 17, 26, 0.04),
+    0 8px 24px -14px rgba(18, 17, 26, 0.14);
 }
 
 body {
   background-color: var(--bg-primary);
   color: var(--text-primary);
-  font-family: "Inter", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Scrollbar */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Ambient light.
+   Two very wide, very low-opacity radials, FIXED so they do not travel
+   with scroll. This is what stops a near-black page reading as a flat
+   void — the eye gets a light source. Kept under 10% opacity because
+   anything stronger starts tinting text contrast. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(
+      60rem 40rem at 15% -10%,
+      rgba(96, 106, 247, 0.09),
+      transparent 70%
+    ),
+    radial-gradient(
+      50rem 34rem at 100% 0%,
+      rgba(155, 124, 248, 0.06),
+      transparent 70%
+    );
 }
-::-webkit-scrollbar-track {
-  background: var(--bg-secondary);
-}
-::-webkit-scrollbar-thumb {
-  background: var(--border-color);
-  border-radius: 3px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--text-muted);
+[data-theme="light"] body::before {
+  display: none;
 }
 
-/* Number formatting */
+/* Content sits above the ambient layer. */
+body > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* ── Typography ──────────────────────────────────────────────────
+   Medium weight, tight tracking. The negative letter-spacing is the
+   single change that most makes a dashboard look designed rather than
+   default, and it must scale with size — the same -0.03em that reads
+   crisp at 32px reads cramped at 13px, so it is applied only to
+   headings. */
+h1,
+h2,
+h3 {
+  font-weight: 500;
+  letter-spacing: -0.03em;
+}
+h4,
+h5,
+h6 {
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+/* Numbers must not jitter as they tick.
+   `tabular-nums` fixes digit width, so a live P&L updating twice a
+   second stays put instead of shivering. */
 .mono {
-  font-family: "JetBrains Mono", "Fira Code", monospace;
+  font-family: var(--font-mono), "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+table,
+input {
   font-variant-numeric: tabular-nums;
 }
 
-/* Status indicators */
+/* ── Surfaces ────────────────────────────────────────────────────
+   Applied to the existing markup pattern rather than by adding a class
+   to every file: components already render
+   `border border-[var(--border-color)] bg-[var(--bg-card)]`, so
+   matching that gives every card the new treatment at once. */
+.bg-\[var\(--bg-card\)\] {
+  box-shadow: var(--shadow-card);
+}
+
+/* Softer card corners.
+   The reference design uses 18-25px on panels against 12px on
+   controls, and that difference is most of why its surfaces read as
+   panels rather than boxes.
+
+   Safe to do globally because this codebase already keeps the two
+   apart by convention: `rounded-xl` appears 39 times and is always a
+   card, `rounded-lg` 82 times and is always a control. Verified before
+   writing this rule — if that convention ever breaks, buttons will
+   visibly round and the cause will be obvious. */
+.rounded-xl {
+  border-radius: var(--radius-card);
+}
+
+/* ── Scrollbar ───────────────────────────────────────────────────
+   Thin and low-contrast. A bright scrollbar on a dark page draws the
+   eye to the one element that carries no information. */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+  background-clip: content-box;
+}
+
+/* ── Status ──────────────────────────────────────────────────────
+   The glow is the point: on a near-black surface a flat 8px dot is
+   ambiguous, while a lit one reads unmistakably as "live". */
 .status-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   display: inline-block;
+  flex: none;
 }
 .status-dot.online {
   background-color: var(--accent-green);
-  box-shadow: 0 0 6px var(--accent-green);
+  box-shadow: 0 0 0 3px rgba(46, 230, 168, 0.14),
+    0 0 10px rgba(46, 230, 168, 0.55);
 }
 .status-dot.offline {
   background-color: var(--accent-red);
-  box-shadow: 0 0 6px var(--accent-red);
+  box-shadow: 0 0 0 3px rgba(255, 84, 112, 0.14),
+    0 0 10px rgba(255, 84, 112, 0.55);
 }
 .status-dot.warning {
   background-color: var(--accent-yellow);
-  box-shadow: 0 0 6px var(--accent-yellow);
+  box-shadow: 0 0 0 3px rgba(255, 192, 67, 0.14),
+    0 0 10px rgba(255, 192, 67, 0.5);
 }
 
-/* Pulse animation for live indicators */
+/* Live indicators.
+   `prefers-reduced-motion` is honoured because this animates
+   continuously — a permanently pulsing element is exactly what that
+   setting exists to stop. */
 @keyframes pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.5; }
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
 }
 .animate-pulse-slow {
-  animation: pulse 2s ease-in-out infinite;
+  animation: pulse 2.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-slow {
+    animation: none;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Interactive polish. Short enough not to feel laggy on a page that
+   repaints every two seconds. */
+button,
+a {
+  transition: background-color 0.15s ease, border-color 0.15s ease,
+    color 0.15s ease, opacity 0.15s ease;
+}
+
+/* Keyboard focus must stay visible. The default ring is nearly
+   invisible against #060510. */
+:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+  border-radius: 6px;
 }
