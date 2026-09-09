@@ -524,9 +524,10 @@ async def fetch_activity(
 
     symbols = await resolve_tokens(db, [e.get("token") for e in events])
     for e in events:
-        resolved = (symbols.get(e.get("token")) or {}).get("symbol")
-        if resolved:
-            e["token_symbol"] = resolved
+        meta = symbols.get(e.get("token")) or {}
+        if meta.get("symbol"):
+            e["token_symbol"] = meta["symbol"]
+        e["token_icon"] = meta.get("icon")
 
     return {
         "events": events,

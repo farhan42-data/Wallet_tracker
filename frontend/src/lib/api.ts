@@ -395,6 +395,8 @@ export interface WalletChainHoldings {
     decimals: number;
     /** null when the token is unnamed or its symbol was unrenderable. */
     symbol: string | null;
+    /** https URL to the token image, or null. Third-party host. */
+    icon: string | null;
   }[];
   fetched_at: string | null;
   error: string | null;
@@ -403,6 +405,7 @@ export interface WalletChainHoldings {
 export interface WalletOpenPosition {
   token_address: string;
   token_symbol: string | null;
+  token_icon: string | null;
   entry_time: string | null;
   entry_price_sol: number | null;
   entry_amount: number | null;
@@ -415,6 +418,7 @@ export interface WalletOpenPosition {
 export interface WalletClosedTrade {
   token_address: string;
   token_symbol: string | null;
+  token_icon: string | null;
   entry_time: string | null;
   exit_time: string | null;
   entry_value_sol: number | null;
@@ -486,6 +490,7 @@ export interface DecisionRow {
   wallet_address: string;
   token_address: string;
   token_symbol: string | null;
+  token_icon: string | null;
   side: string;
   outcome: string;
   copy_score: number | null;

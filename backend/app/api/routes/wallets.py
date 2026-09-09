@@ -902,6 +902,9 @@ async def get_wallet_holdings(
     def _sym(mint, stored=None):
         return (symbols.get(mint) or {}).get("symbol") or stored
 
+    def _icon(mint):
+        return (symbols.get(mint) or {}).get("icon")
+
     return {
         "wallet_id": str(wallet.id),
         "address": wallet.address,
@@ -912,7 +915,7 @@ async def get_wallet_holdings(
         "chain": {
             **chain.as_dict(),
             "tokens": [
-                {**t.as_dict(), "symbol": _sym(t.mint)}
+                {**t.as_dict(), "symbol": _sym(t.mint), "icon": _icon(t.mint)}
                 for t in chain.tokens
             ],
         },
@@ -920,6 +923,7 @@ async def get_wallet_holdings(
             {
                 "token_address": t.token_address,
                 "token_symbol": _sym(t.token_address, t.token_symbol),
+                "token_icon": _icon(t.token_address),
                 "entry_time": (
                     t.entry_time.isoformat() if t.entry_time else None
                 ),
@@ -941,6 +945,7 @@ async def get_wallet_holdings(
             {
                 "token_address": t.token_address,
                 "token_symbol": _sym(t.token_address, t.token_symbol),
+                "token_icon": _icon(t.token_address),
                 "entry_time": (
                     t.entry_time.isoformat() if t.entry_time else None
                 ),

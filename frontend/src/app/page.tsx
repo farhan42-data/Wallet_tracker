@@ -10,6 +10,7 @@ import {
   getRecentDecisions,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { TokenIcon } from "@/components/tokens/TokenIcon";
 import { STEADY_MS } from "@/lib/swr";
 
 function StatCard({
@@ -296,7 +297,11 @@ export default function OverviewPage() {
                         >
                           {dec.side}
                         </span>
-                        <span className="text-sm font-medium">
+                        <span className="inline-flex items-center gap-1.5 text-sm font-medium">
+                          <TokenIcon
+                            src={dec.token_icon}
+                            symbol={dec.token_symbol}
+                          />
                           {dec.token_symbol ?? "unknown symbol"}
                         </span>
                         <button

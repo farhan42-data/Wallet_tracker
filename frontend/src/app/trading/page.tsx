@@ -17,6 +17,7 @@ import {
   getRecentDecisions,
 } from "@/lib/api";
 import { cn, modeEmoji } from "@/lib/utils";
+import { TokenIcon } from "@/components/tokens/TokenIcon";
 import { LIVE_MS, STEADY_MS } from "@/lib/swr";
 
 const MODES = ["OFF", "PAPER", "SHADOW", "LIVE"] as const;
@@ -356,7 +357,12 @@ export default function TradingPage() {
                       className="border-b border-[var(--border-color)]/50"
                     >
                       <td className="py-2">
-                        <div className="font-medium">
+                        <div className="flex items-center gap-2 font-medium">
+                          <TokenIcon
+                            src={row.token_icon as string | null}
+                            symbol={row.token_symbol as string | null}
+                            size={18}
+                          />
                           {row.token_symbol
                             ? String(row.token_symbol)
                             : "unknown symbol"}

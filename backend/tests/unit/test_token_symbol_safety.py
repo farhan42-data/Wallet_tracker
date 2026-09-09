@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.services.tokens.metadata import clean_symbol
+from app.services.tokens.metadata import clean_icon, clean_symbol
 
 
 class TestInvisibleSymbolsAreRefused:
@@ -100,3 +100,41 @@ class TestImpersonationIsNotClaimedToBeHandled:
         assert clean_symbol("USDT") == "USDT"
         assert clean_symbol("NOTlHNG") == "NOTlHNG"
         assert clean_symbol("UNCIHLL") == "UNCIHLL"
+
+
+class TestIconUrlsAreRestrictedToHttps:
+    """An icon URL is chosen by whoever minted the token.
+
+    Observed hosts on this deployment's own data: `ipfs.io`,
+    `api.vortexdeployer.com`, `metadata.j7tracker.io`. None are ours,
+    and any of them may be hostile, dead, or enormous.
+    """
+
+    def test_https_is_kept(self):
+        url = "https://ipfs.io/ipfs/Qmceg5R7gb89p8wQ8Dmps9mePtJnAZnMt1m"
+        assert clean_icon(url) == url
+
+    @pytest.mark.parametrize("value,why", [
+        ("http://example.com/i.png",
+         "plain http is blocked as mixed content on an https dashboard, "
+         "so storing it only produces a broken image later"),
+        ("data:image/png;base64," + "A" * 900,
+         "a data URI can exceed the 512-char column and would be stored "
+         "truncated, i.e. corrupt"),
+        ("javascript:alert(1)", "no legitimate meaning in an img src"),
+        ("//evil.example/x.png", "protocol-relative, scheme unknowable"),
+        ("/local/path.png", "relative paths resolve against OUR origin"),
+        ("", "empty"),
+        (None, "absent"),
+    ])
+    def test_refused(self, value, why):
+        assert clean_icon(value) is None, f"accepted {value!r}: {why}"
+
+    def test_overlong_https_is_refused_not_truncated(self):
+        """The column is String(512); a cut URL is a broken URL.
+
+        Truncating would store something that can never load, and which
+        looks valid to every later reader. Refusing means the UI falls
+        back to the symbol, which works.
+        """
+        assert clean_icon("https://x.example/" + "a" * 600) is None

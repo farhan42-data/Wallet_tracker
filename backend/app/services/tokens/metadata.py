@@ -126,6 +126,46 @@ def clean_symbol(value: Optional[str]) -> Optional[str]:
     return stripped[:32]
 
 
+#: Schemes an icon URL may use. Everything else is refused.
+_ALLOWED_ICON_SCHEMES = ("https://",)
+
+
+def clean_icon(value: Optional[str]) -> Optional[str]:
+    """An icon URL safe to hand a browser, or None.
+
+    Icon URLs are attacker-controlled in the same way symbols are: the
+    host is chosen by whoever minted the token. In practice they are IPFS
+    gateway links, but nothing forces that.
+
+    HTTPS ONLY, and that is the whole check that matters.
+
+      * `http://` would be blocked as mixed content on an HTTPS dashboard
+        anyway, so storing it just produces a broken image later.
+      * `data:` can carry a megabyte of base64 into a column bounded at
+        512 and would be truncated into a corrupt URI.
+      * anything else — `javascript:`, `file:`, a bare path — has no
+        legitimate meaning in an <img src> and is refused rather than
+        stored for a future reader to trust.
+
+    NOT validated: whether the host is reputable, or whether the image is
+    what it claims. That cannot be decided here. The mitigations live
+    where the URL is used — the browser is told to send no referrer, the
+    element is size-bounded, and a load failure falls back to the
+    symbol — because those work regardless of who the host turns out to
+    be.
+    """
+    if not value:
+        return None
+    url = value.strip()
+    if not url.lower().startswith(_ALLOWED_ICON_SCHEMES):
+        return None
+    if len(url) > 512:
+        # Bounded by the column. Truncating a URL yields a broken one, so
+        # refuse instead of storing something that cannot work.
+        return None
+    return url
+
+
 def _looks_like_mint(value: Optional[str]) -> bool:
     """Cheap sanity check before spending a request on a string.
 
@@ -181,16 +221,15 @@ async def resolve_tokens(
 ) -> Dict[str, dict]:
     """Symbol/name/decimals for each mint, from cache or the provider.
 
-    Returns a mapping of mint -> {symbol, name, decimals}. A mint that
+    Returns a mapping of mint -> {symbol, name, decimals, icon}. A mint that
     could not be resolved is simply absent, so callers keep their
     existing fallback to the address.
 
-    The provider also returns an icon URL. It is deliberately NOT stored:
-    the only candidate column is `metadata_uri`, which means the Metaplex
-    metadata JSON document, and putting an image URL there would make the
-    column mean two different things depending on who wrote the row.
-    Token logos are worth having — they need their own column and a
-    migration, not a borrowed one.
+    `icon` is an https URL to the token's image, or None. It lives in
+    its own `logo_uri` column (migration 0019) rather than in
+    `metadata_uri`, which means the Metaplex metadata DOCUMENT — one
+    column cannot mean both a JSON file and a PNG without every reader
+    having to guess which it got.
 
     COMMITS ITS OWN WRITES, and takes an `AsyncSession` only to read the
     cache. The cache fill is incidental to whatever the caller was doing
@@ -218,6 +257,7 @@ async def resolve_tokens(
                 "symbol": cached_symbol,
                 "name": row.name,
                 "decimals": row.decimals,
+                "icon": clean_icon(row.logo_uri),
             }
 
     # Ask about anything we have never seen, plus anything we have seen
@@ -245,6 +285,7 @@ async def resolve_tokens(
             "symbol": clean_symbol((item or {}).get("symbol")),
             "name": (item or {}).get("name"),
             "decimals": (item or {}).get("decimals"),
+            "logo_uri": clean_icon((item or {}).get("icon")),
             # `…pump` is the pump.fun mint suffix. Recorded because the
             # product is pump.fun-centric and the column already exists;
             # it is a naming convention, not a guarantee, and nothing
@@ -258,6 +299,7 @@ async def resolve_tokens(
                 "symbol": cleaned,
                 "name": item.get("name"),
                 "decimals": item.get("decimals"),
+                "icon": clean_icon(item.get("icon")),
             }
 
     # A row is written even when the lookup FAILED, with a null symbol.
@@ -284,6 +326,7 @@ async def _cache(records: List[dict]) -> None:
                     "symbol": stmt.excluded.symbol,
                     "name": stmt.excluded.name,
                     "decimals": stmt.excluded.decimals,
+                    "logo_uri": stmt.excluded.logo_uri,
                     "is_pump_fun": stmt.excluded.is_pump_fun,
                     "updated_at": stmt.excluded.updated_at,
                 },

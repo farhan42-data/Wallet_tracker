@@ -24,6 +24,7 @@
 import useSWR from "swr";
 import { getWalletHoldings, WalletHoldings } from "@/lib/api";
 import { LIVE_MS } from "@/lib/swr";
+import { TokenIcon } from "@/components/tokens/TokenIcon";
 
 function Num({
   value,
@@ -104,11 +105,13 @@ export function WalletHoldingsPanel({ walletId }: { walletId: string }) {
                 type="button"
                 onClick={() => navigator.clipboard?.writeText(t.mint)}
                 title={`${t.mint} — click to copy`}
-                className="rounded bg-[var(--bg-card)] px-2 py-1 font-mono text-[11px] hover:text-[var(--accent-blue)]"
+                className="inline-flex items-center gap-1.5 rounded bg-[var(--bg-card)] px-2 py-1 font-mono text-[11px] hover:text-[var(--accent-blue)]"
               >
-                {/* Symbol is a LABEL; the mint is the identity. Anyone
-                    can name a token "USDT", so the address stays on the
-                    tooltip and the copy action, always. */}
+                {/* Icon and symbol are both LABELS; the mint is the
+                    identity. A token can display any image and any name,
+                    including a real project's, so the address stays on
+                    the tooltip and the copy action, always. */}
+                <TokenIcon src={t.icon} symbol={t.symbol} />
                 {t.symbol ?? `${t.mint.slice(0, 6)}…${t.mint.slice(-4)}`}{" "}
                 <span className="text-[var(--text-muted)]">
                   {t.amount.toLocaleString(undefined, {
@@ -154,7 +157,16 @@ export function WalletHoldingsPanel({ walletId }: { walletId: string }) {
                     className="border-t border-[var(--border-color)]/40"
                   >
                     <td className="py-1 pr-3 font-mono">
-                      {p.token_symbol ?? `${p.token_address.slice(0, 8)}…`}
+                      <span className="inline-flex items-center gap-1.5">
+                        <TokenIcon
+                          src={p.token_icon}
+                          symbol={p.token_symbol}
+                        />
+                        <span title={p.token_address}>
+                          {p.token_symbol ??
+                            `${p.token_address.slice(0, 8)}…`}
+                        </span>
+                      </span>
                     </td>
                     <td className="py-1 pr-3 font-mono">
                       <Num value={p.entry_price_sol} digits={9} />
@@ -208,9 +220,10 @@ export function WalletHoldingsPanel({ walletId }: { walletId: string }) {
             {data.recent_closed.slice(0, 8).map((t, i) => (
               <span
                 key={`${t.token_address}-${i}`}
-                className="rounded bg-[var(--bg-card)] px-2 py-1 font-mono text-[11px]"
+                className="inline-flex items-center gap-1.5 rounded bg-[var(--bg-card)] px-2 py-1 font-mono text-[11px]"
                 title={t.token_address}
               >
+                <TokenIcon src={t.token_icon} symbol={t.token_symbol} />
                 {t.token_symbol ?? `${t.token_address.slice(0, 6)}…`}{" "}
                 <span
                   className={

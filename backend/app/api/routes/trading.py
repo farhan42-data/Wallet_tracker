@@ -324,6 +324,7 @@ async def get_open_positions(db: AsyncSession = Depends(get_db)):
                     (symbols.get(p.token_address) or {}).get("symbol")
                     or p.token_symbol
                 ),
+                "token_icon": (symbols.get(p.token_address) or {}).get("icon"),
                 "source_wallet_address": p.source_wallet_address,
                 "entry_price_sol": p.entry_price_sol,
                 "quantity": p.quantity,
@@ -468,6 +469,7 @@ async def get_recent_decisions(
                     (symbols.get(s.token_address) or {}).get("symbol")
                     or s.token_symbol
                 ),
+                "token_icon": (symbols.get(s.token_address) or {}).get("icon"),
                 "side": s.side,
                 "outcome": d.outcome.value if hasattr(d.outcome, "value") else d.outcome,
                 "copy_score": d.copy_score,

@@ -58,6 +58,16 @@ class Token(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     # Metadata
     metadata_uri: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    #: The token's ICON, as an absolute http(s) URL.
+    #:
+    #: Separate from `metadata_uri`, which is the Metaplex metadata
+    #: DOCUMENT — a JSON file of which the image is one field. One column
+    #: cannot mean both without every reader having to guess which.
+    #:
+    #: Attacker-controlled, like `symbol`: the host is chosen by whoever
+    #: minted the token. Validated for scheme before it is written, and
+    #: loaded by the browser without a referrer.
+    logo_uri: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     last_updated: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
