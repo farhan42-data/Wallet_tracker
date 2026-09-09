@@ -125,6 +125,18 @@ class SizingInputs:
     #: `_cap_liquidity`. None means the caller did not measure it, which
     #: is treated as "not enough evidence" rather than "plenty".
     liquidity_prints: Optional[int] = None
+    #: How large this trade is by the SOURCE's own standards, as a
+    #: multiplier on the request. 1.0 is neutral and is what every
+    #: caller gets that does not supply it, so adding this signal
+    #: changed no existing behaviour.
+    #:
+    #: It scales the REQUEST rather than joining the cap list, because
+    #: caps may only reduce — see `source_conviction` for why that
+    #: invariant matters.
+    source_conviction_multiplier: float = 1.0
+    #: The human-readable reason for the multiplier, carried into the
+    #: outcome so a size can be explained without recomputing it.
+    source_conviction_detail: Optional[str] = None
 
 
 @dataclass
@@ -152,6 +164,9 @@ class SizingOutcome:
     #: that" — and reconstructing it later from a Signal is not possible:
     #: `signals` stores source value in USD, never SOL.
     source_value_sol: Optional[float] = None
+    #: The source-conviction signal that scaled the request, and why.
+    source_conviction_multiplier: float = 1.0
+    source_conviction_detail: Optional[str] = None
 
     def as_dict(self) -> dict:
         return {
@@ -264,10 +279,24 @@ class PositionSizer:
             return out
 
         # ── The request ─────────────────────────────────────────────
+        # OUR conviction (the wallet's score) x THEIRS (how large this
+        # trade is by their own standards). The second defaults to 1.0,
+        # so a caller that does not measure it sizes exactly as before.
+        #
+        # This multiplies the REQUEST and not a cap. Every cap below
+        # still binds, so the most an unusually confident source can do
+        # is move us up to our own configured limits — never past them.
+        source_mult = inp.source_conviction_multiplier
+        if source_mult is None or source_mult <= 0:
+            source_mult = 1.0
+        out.source_conviction_multiplier = source_mult
+        out.source_conviction_detail = inp.source_conviction_detail
+
         requested = (
             inp.equity_sol
             * (self.base_position_pct / 100.0)
             * inp.conviction_multiplier
+            * source_mult
         )
         out.requested_notional_sol = round(requested, 9)
         out.constraints.append(SizingConstraint(
@@ -275,8 +304,14 @@ class PositionSizer:
             detail=(
                 f"{self.base_position_pct:.1f}% of {inp.equity_sol:.6f} SOL "
                 f"equity x {inp.conviction_multiplier:.2f} conviction"
+                + (
+                    f" x {source_mult:.2f} source conviction"
+                    if source_mult != 1.0 else ""
+                )
             ),
         ))
+        if inp.source_conviction_detail:
+            out.reasons.append(inp.source_conviction_detail)
 
         # ── Caps ────────────────────────────────────────────────────
         self._cap_cash(out, spendable, inp)

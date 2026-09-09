@@ -25,6 +25,7 @@ from app.core.config import settings
 from app.core.logging import get_logger
 from app.services.decision.engine import DecisionEngine, SignalContext
 from app.services.risk.engine import RiskEngine, RiskContext
+from app.services.strategy import source_conviction
 from app.services.strategy.sizing import (
     PositionSizer, SizingInputs, SizingOutcome, LIQ_UNKNOWN,
 )
@@ -277,6 +278,22 @@ class StrategyRuntime:
         # cash by a fixed percentage, which ignored the source trade size
         # entirely, held nothing back for fees, and on a ~1 SOL account
         # produced positions too small to be economic.
+        # HOW HARD DID THE SOURCE BACK THIS ONE, BY THEIR OWN STANDARDS?
+        #
+        # `size_multiplier` above is entirely OUR opinion of the wallet —
+        # its skill score, graded to 0.25/0.5/1.0. Their own conviction
+        # was not read at all, so a wallet's routine buy and the largest
+        # buy of its life were sized identically. One tracked wallet's
+        # biggest trade is 162x its median; that is a signal worth having.
+        #
+        # The median comes off the intelligence snapshot, which is built
+        # point-in-time, so a backtest cannot see sizes from the future.
+        conviction = source_conviction.assess(
+            ctx.source_value_sol,
+            getattr(intel, "median_trade_sol", None),
+            getattr(intel, "sized_trade_count", 0),
+        )
+
         sizing = self.sizer.size(SizingInputs(
             conviction_multiplier=d.size_multiplier,
             equity_sol=ctx.portfolio.equity_sol,
@@ -286,6 +303,12 @@ class StrategyRuntime:
             source_value_sol=ctx.source_value_sol,
             liquidity_sol=ctx.market.liquidity_sol,
             liquidity_prints=ctx.market.liquidity_prints,
+            source_conviction_multiplier=conviction.multiplier,
+            source_conviction_detail=(
+                conviction.detail
+                if conviction.basis == source_conviction.BASIS_MEASURED
+                else None
+            ),
         ))
         d.sizing = sizing
         d.notional_sol = sizing.approved_notional_sol

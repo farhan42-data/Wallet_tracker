@@ -66,6 +66,20 @@ class WalletIntelligenceSnapshot:
     warnings: List[str] = field(default_factory=list)
     is_scorable: bool = False
 
+    # ── The wallet's OWN typical trade size ─────────────────────────
+    #
+    # Used by `strategy/source_conviction.py` to ask whether the trade
+    # in front of us is unusual FOR THIS WALLET. Computed here, from the
+    # same `all_trades` the score is built from, rather than queried at
+    # decision time — that is what makes it point-in-time correct. A
+    # median read fresh from the database during a backtest would
+    # include trades the strategy could not have seen, which is exactly
+    # the look-ahead this snapshot exists to prevent.
+    median_trade_sol: Optional[float] = None
+    #: How many sized trades produced the median. Sizing refuses to act
+    #: on too few, so the count travels with the value.
+    sized_trade_count: int = 0
+
     def as_dict(self) -> dict:
         return {
             "wallet_address": self.wallet_address,
@@ -141,6 +155,19 @@ def build_snapshot(
     completed = _to_completed(all_trades)
     open_positions = _to_open(all_trades, as_of)
 
+    # Median entry size across everything visible at `as_of`. Median
+    # rather than mean because these distributions are extremely
+    # skewed — one wallet's largest trade is 162x its median, and a mean
+    # would be dragged toward the outliers it is meant to detect.
+    sized = sorted(
+        t.entry_value_sol for t in all_trades
+        if getattr(t, "entry_value_sol", None)
+        and t.entry_value_sol > 0
+        and t.entry_time is not None
+        and t.entry_time <= as_of
+    )
+    median_trade_sol = _median(sized)
+
     score: WalletScore = score_wallet(
         completed,
         open_positions,
@@ -168,8 +195,26 @@ def build_snapshot(
         reasons=score.reasons,
         warnings=score.warnings,
         is_scorable=score.overall_score is not None,
+        median_trade_sol=median_trade_sol,
+        sized_trade_count=len(sized),
     )
     return snap
+
+
+def _median(values) -> Optional[float]:
+    """Median of a SORTED sequence, or None when there is nothing.
+
+    Local rather than `statistics.median` so an empty input returns None
+    instead of raising — an unscored wallet is a normal state here, not
+    an error.
+    """
+    n = len(values)
+    if n == 0:
+        return None
+    mid = n // 2
+    if n % 2:
+        return float(values[mid])
+    return (float(values[mid - 1]) + float(values[mid])) / 2.0
 
 
 async def load_wallet_trades(
