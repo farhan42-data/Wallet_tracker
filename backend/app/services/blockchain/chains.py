@@ -1,0 +1,194 @@
+"""Which chain a value belongs to, and what a valid address looks like.
+
+PHASE 0 OF THE ROBINHOOD CHAIN MIGRATION. See
+`ROBINHOOD_CHAIN_MIGRATION.md`. This module adds a seam and changes no
+behaviour: Solana remains the only chain the system actually talks to,
+and every existing caller keeps its existing answer.
+
+WHY A SEAM IS NEEDED AT ALL
+
+`providers.py` declares four abstract interfaces and calls its transfer
+object "Normalized transaction from any blockchain data provider". It is
+not normalized — `signature`, `slot`, `fee_sol` and `program_id` are
+Solana vocabulary, and there has only ever been one implementation. An
+abstraction with a single implementation is shaped around that
+implementation; you find out which parts were real the first time you
+add a second.
+
+Address validation had the same problem, in the one place it is most
+load-bearing: `validate_new_address` hardcodes base58 and 32 bytes, and
+its error messages say "a Solana address". A wallet address is the very
+first thing a user types, so it is also the first thing that breaks on
+another chain.
+
+WHAT THIS IS NOT
+
+It is not an EVM implementation. Nothing here connects to Robinhood
+Chain, and `DEFAULT_CHAIN` is SOLANA. It is the shape that lets one be
+added without editing forty call sites — and it is worth having on its
+own merits, because it turns a decorative abstraction into a real one.
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Optional, Tuple
+
+_HEX = set("0123456789abcdefABCDEF")
+
+
+class Chain(str, Enum):
+    """A chain this system can be pointed at.
+
+    `str`-valued so it serialises into JSON, a database column and a log
+    line without a conversion at every boundary — the same reason the
+    other enums in this codebase are.
+    """
+
+    SOLANA = "SOLANA"
+    #: Robinhood Chain. EVM, Arbitrum Orbit stack, mainnet chain ID 4663
+    #: and testnet 46630. Declared before it is implemented so that the
+    #: code which must branch on chain has something to branch on, and so
+    #: the branches are visible in review rather than implied.
+    ROBINHOOD = "ROBINHOOD"
+
+
+#: EVM chain IDs, for the day the signer needs them. An EIP-155 signature
+#: commits to the chain ID, which is what stops a transaction signed for
+#: a testnet being replayed on mainnet — so these are a safety boundary,
+#: not configuration trivia.
+EVM_CHAIN_IDS = {
+    "robinhood-mainnet": 4663,
+    "robinhood-testnet": 46630,
+}
+
+
+#: The chain in force. Solana today, and deliberately a module constant
+#: rather than a setting: making it configurable before a second chain
+#: exists would invite a deployment to select a chain with no
+#: implementation behind it.
+DEFAULT_CHAIN = Chain.SOLANA
+
+
+def native_symbol(chain: Chain) -> str:
+    """Ticker of the chain's native asset, for display only.
+
+    Never for arithmetic. Amounts move through this system as floats in
+    NATIVE UNITS — 0.5 means half a SOL or half an ETH — which is why
+    the sizing, risk and P&L layers port between chains untouched. A
+    function that returned a decimals count would invite someone to
+    multiply by it downstream, where the value has already been
+    converted.
+    """
+    return {Chain.SOLANA: "SOL", Chain.ROBINHOOD: "ETH"}[chain]
+
+
+def validate_address(
+    address: str, chain: Chain = DEFAULT_CHAIN,
+) -> Tuple[bool, Optional[str]]:
+    """Is this a well-formed address on `chain`?
+
+    Returns `(ok, error)`, where the error is written for the person who
+    typed the address rather than for a log line — this is the first
+    thing a user does, and "invalid address" tells them nothing about
+    which character was wrong.
+
+    Well-formed is not the same as existing. Neither chain lets you
+    prove an address is in use without a network call, and refusing an
+    unfunded address would refuse a legitimate new wallet.
+    """
+    if address is None or not str(address).strip():
+        return False, "Wallet address is required."
+
+    address = str(address).strip()
+
+    if chain is Chain.SOLANA:
+        return _validate_solana(address)
+    if chain is Chain.ROBINHOOD:
+        return _validate_evm(address)
+    return False, f"Unsupported chain: {chain}."
+
+
+def _validate_solana(address: str) -> Tuple[bool, Optional[str]]:
+    """Delegates the base58 decode rather than reimplementing it.
+
+    `wallets/provenance.py` already owns what base58 means for this
+    system, and a second copy here would be a second definition free to
+    drift from the first — the same defect this codebase fixed for
+    decisions, where the live path and the backtest each had their own
+    idea of what a COPY was. Imported at call time to keep the module
+    dependency one-directional.
+    """
+    from app.services.wallets.provenance import (
+        _BASE58, decode_base58_length,
+    )
+
+    if len(address) < 32 or len(address) > 44:
+        return False, (
+            f"A Solana address is 32-44 characters; this one is "
+            f"{len(address)}."
+        )
+
+    length = decode_base58_length(address)
+    if length is None:
+        bad = sorted({c for c in address if c not in _BASE58})
+        return False, (
+            f"Not valid base58 — these characters cannot appear in a "
+            f"Solana address: {' '.join(bad)}. Note that base58 excludes "
+            f"0, O, I and l to avoid visual ambiguity."
+        )
+    if length != 32:
+        return False, (
+            f"Decodes to {length} bytes; a Solana public key is exactly 32."
+        )
+    return True, None
+
+
+def _validate_evm(address: str) -> Tuple[bool, Optional[str]]:
+    """An EVM address: `0x` and exactly 40 hex characters.
+
+    Checksum casing (EIP-55) is deliberately NOT enforced. It is a
+    useful signal and a bad gate: addresses are routinely passed around
+    lowercased by explorers, wallets and APIs, so rejecting a
+    non-checksummed address would reject correct input from most places
+    a user copies one. Mixed case is preserved rather than normalised so
+    a caller that wants to verify the checksum still can.
+    """
+    if not address.startswith("0x"):
+        return False, (
+            "An EVM address starts with 0x — this one does not. If you "
+            "have pasted a Solana address, note that this deployment is "
+            "configured for an EVM chain."
+        )
+
+    body = address[2:]
+    if len(body) != 40:
+        return False, (
+            f"An EVM address is 0x followed by exactly 40 hex characters "
+            f"(42 in total); this one has {len(body)} after 0x."
+        )
+
+    bad = sorted({c for c in body if c not in _HEX})
+    if bad:
+        return False, (
+            f"Not valid hexadecimal — these characters cannot appear in "
+            f"an EVM address: {' '.join(bad)}."
+        )
+
+    if int(body, 16) == 0:
+        return False, (
+            "That is the zero address, which is the burn address and "
+            "cannot be tracked as a wallet."
+        )
+    return True, None
+
+
+def transaction_id_label(chain: Chain = DEFAULT_CHAIN) -> str:
+    """What this chain calls a transaction identifier.
+
+    Solana says "signature", EVM says "transaction hash", and the
+    dashboard should use the word the user's block explorer uses. The
+    system stores the value under one name internally; only the label
+    changes.
+    """
+    return "signature" if chain is Chain.SOLANA else "transaction hash"

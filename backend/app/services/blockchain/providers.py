@@ -17,7 +17,40 @@ from typing import Any, Optional
 
 @dataclass
 class ParsedTransaction:
-    """Normalized transaction from any blockchain data provider."""
+    """One transaction, as any chain's provider reports it.
+
+    THE FIELD NAMES ARE SOLANA'S, AND THAT IS DELIBERATE FOR NOW.
+
+    This class called itself "normalized" while naming its fields
+    `signature`, `slot`, `fee_sol` and `program_id` — Solana vocabulary
+    throughout. It had one implementation, and an abstraction with one
+    implementation is shaped around that implementation.
+
+    Phase 0 of the Robinhood Chain migration adds the neutral vocabulary
+    as READ-ONLY properties below rather than renaming the fields. The
+    direction matters:
+
+      * renaming would break every construction site, six of which are
+        in tests, and the gate for this phase is that all 2,168 tests
+        pass UNCHANGED. A phase that edits tests to make itself pass has
+        proved nothing.
+      * a rename is also a 1,373-site change across money-handling code
+        for zero behaviour change, which would bury the real work where
+        no reviewer could find it.
+
+    So new code reads `tx_id`, `block_number`, `fee_native` and
+    `value_native`; old code keeps reading `signature`, `slot`,
+    `fee_sol` and `value_sol`; and both see the same value. The fields
+    can be renamed later, alone, mechanically, with tests green either
+    side.
+
+    UNITS. `fee_sol` and `value_sol` are floats in NATIVE UNITS — 0.5
+    means half a SOL, never 500000000 lamports. That is the property
+    which lets sizing, risk and P&L port between chains untouched: a
+    float in native units is decimals-agnostic, so 0.5 ETH behaves
+    identically. Only the seven files that convert raw integers at the
+    provider boundary care that SOL has 9 decimals and ETH has 18.
+    """
     signature: str
     slot: int
     block_time: datetime
@@ -47,6 +80,41 @@ class ParsedTransaction:
 
     # Raw
     raw_data: dict | None = None
+
+    # ── Chain-neutral vocabulary ────────────────────────────────────
+    #
+    # Read-only aliases, so existing constructors are untouched. Each
+    # names the same value in words that are true on any chain.
+
+    @property
+    def tx_id(self) -> str:
+        """Solana calls this a signature; EVM calls it a transaction hash."""
+        return self.signature
+
+    @property
+    def block_number(self) -> int:
+        """Solana calls this a slot; EVM calls it a block number."""
+        return self.slot
+
+    @property
+    def fee_native(self) -> float:
+        """Fee in the chain's native asset. Float, native units."""
+        return self.fee_sol
+
+    @property
+    def value_native(self) -> float | None:
+        """Trade value in the chain's native asset. Float, native units."""
+        return self.value_sol
+
+    @property
+    def venue(self) -> str | None:
+        """Where it traded. `dex` on Solana; a router or pool on EVM."""
+        return self.dex
+
+    @property
+    def contract_address(self) -> str | None:
+        """Solana calls this a program id; EVM calls it a contract."""
+        return self.program_id
 
 
 @dataclass
@@ -113,7 +181,13 @@ class BlockchainDataProvider(ABC):
 
     @abstractmethod
     async def validate_address(self, address: str) -> bool:
-        """Check if a Solana address is valid."""
+        """Is this a well-formed address on the provider's chain?
+
+        Named for the chain the IMPLEMENTATION serves, not for Solana —
+        the previous docstring said "a Solana address" on an interface
+        whose entire purpose is that it might not be. See
+        `blockchain/chains.py` for the shared validator.
+        """
         ...
 
     @abstractmethod
