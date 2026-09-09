@@ -137,11 +137,11 @@ Dashboard at `http://localhost:3000`, API docs at `http://localhost:8000/docs`.
 
 ```bash
 cd backend
-pytest tests/unit          # 1801 tests, no network
+pytest tests/unit          # 1864 tests, no network
 pytest tests/integration   # 343 tests, needs a database
 ```
 
-**2144 tests, on Python 3.12** — the version CI and the Dockerfile use.
+**2207 tests, on Python 3.12** — the version CI and the Dockerfile use.
 Running them on 3.9 passes too but proves less: the pins were once declared
 "3.9 compatible" while production ran 3.12, and `pandas 2.0.3` has no 3.12
 wheel at all.
@@ -435,6 +435,72 @@ Documented because they materially affect interpretation.
   content and refuses to produce an archive that contains any.
 
 ---
+
+## Robinhood Chain (in progress)
+
+The system is being ported to **Robinhood Chain** — an EVM L2 whose
+mainnet launched 1 July 2026 and where memecoins, not tokenised stocks,
+drive most activity. That is the same market structure this system was
+built for. The full plan, including token design, is in
+[`ROBINHOOD_CHAIN_MIGRATION.md`](ROBINHOOD_CHAIN_MIGRATION.md).
+
+**Solana remains the only chain the running system trades on.**
+`DEFAULT_CHAIN` is `SOLANA` and nothing below is wired into the live
+pipeline.
+
+| Phase | State |
+|---|---|
+| 0 — chain-neutral seam | **done** |
+| 1 — read-only EVM provider | **done** |
+| 2 — indexer for wallet history | not started |
+| 3 — listener | not started |
+| 4 — paper trading on Robinhood Chain | not started |
+| 5-8 — routing, signer, live, recalibration | not started |
+
+### What phases 0 and 1 actually built
+
+`blockchain/chains.py` — a `Chain` enum, per-chain address validation
+(base58 vs `0x`+40 hex), EIP-155 chain IDs (4663 / 46630), and the
+identity of each chain's native asset. `ParsedTransaction` gained
+chain-neutral read aliases (`tx_id`, `block_number`, `fee_native`,
+`value_native`) over the Solana-named fields; nothing was renamed,
+because six of its eight construction sites are in tests and the gate
+for that phase was that every existing test passes untouched.
+
+`blockchain/robinhood_provider.py` — reads and decodes Robinhood Chain
+over public JSON-RPC. Verified against live mainnet in both directions,
+with fee and amounts matching a hand computation from the raw hex:
+
+```
+BUY   0.006481 ETH  ->  279,704.7274215438 tokens
+SELL  604,453.8694 tokens  ->  0.0228687426 ETH
+```
+
+Three findings worth recording, because each was only discoverable by
+running real data through the code:
+
+- **Exits are invisible to logs.** A sell into native ETH ends with the
+  router unwrapping WETH and forwarding ETH by internal call, and
+  internal calls emit no log. Netting transfers alone sees a token leave
+  and nothing arrive, so a real exit reads as "not a swap" — the SELL
+  half of the copy loop. Tracing would answer it properly; the public
+  endpoint offers neither `debug_traceTransaction` nor
+  `trace_transaction`, so the unwrap is inferred from a WETH burn inside
+  a transaction the wallet sent, and the limits of that inference are
+  written at the code.
+- **`classify_parsed` was chain-bound.** It compared against `SOL_MINT`,
+  so a correctly parsed EVM sell fell through to `TOKEN_SWAP`. Native
+  asset identity now lives in the seam.
+- **Decimals are read, never assumed.** USDG on this chain uses 6, not
+  18. A default would misreport an amount by a factor of a trillion on a
+  number the system sizes positions from, so an unscalable amount is
+  omitted rather than guessed.
+
+Wallet history and ERC-20 balance enumeration raise an explicit
+unsupported-operation error rather than returning empty. Plain EVM RPC
+indexes by block and log topic, never by sender — and an empty list is
+indistinguishable from "this wallet never traded", which would have the
+intelligence layer score a busy wallet as having no history.
 
 ## Status
 

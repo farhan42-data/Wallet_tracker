@@ -152,11 +152,24 @@ def classify_parsed(parsed, result: "LiveEventResult") -> None:
         result.skipped_reason = "Not a swap by this wallet — no trading signal."
         return
 
-    if parsed.token_in_address == SOL_MINT:
+    # "Was the native asset on one side of this?" — asked of the seam
+    # rather than compared against SOL_MINT directly.
+    #
+    # The literal comparison was correct while Solana was the only chain
+    # and silently wrong the moment it was not: a correctly parsed
+    # Robinhood Chain SELL has WETH on the out side, does not equal
+    # SOL_MINT, and fell through to TOKEN_SWAP — a real exit that the
+    # copy loop would never have recognised. Found by running a real
+    # mainnet transaction through this function, not by reading it.
+    #
+    # Solana behaviour is unchanged: SOL_MINT is in `NATIVE_MINTS`.
+    from app.services.blockchain.chains import is_native_asset
+
+    if is_native_asset(parsed.token_in_address):
         result.classification = "BUY"
         result.side = "BUY"
         result.token_address = parsed.token_out_address
-    elif parsed.token_out_address == SOL_MINT:
+    elif is_native_asset(parsed.token_out_address):
         result.classification = "SELL"
         result.side = "SELL"
         result.token_address = parsed.token_in_address

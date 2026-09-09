@@ -183,6 +183,41 @@ def _validate_evm(address: str) -> Tuple[bool, Optional[str]]:
     return True, None
 
 
+#: The mint/contract that represents the chain's NATIVE asset in a swap.
+#:
+#: Every chain wraps its native token to trade it on an AMM, so a swap
+#: never names "SOL" or "ETH" directly — it names the wrapped contract.
+#: Classification asks "was the native asset on one side of this?", and
+#: that question needs this set to be answerable on more than one chain.
+#:
+#: A SET rather than a per-chain lookup because `classify_parsed` sees a
+#: ParsedTransaction with no chain field on it. Membership is safe
+#: precisely because the address FORMATS cannot collide: a base58 Solana
+#: mint can never equal a 0x-prefixed EVM contract.
+NATIVE_MINTS = {
+    # Wrapped SOL.
+    "So11111111111111111111111111111111111111112",
+    # Wrapped ETH on Robinhood Chain. Verified on chain: symbol WETH,
+    # 18 decimals, the second most transferred token on the network.
+    "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
+}
+
+
+def is_native_asset(address: Optional[str]) -> bool:
+    """Is this the native asset of some supported chain?
+
+    Case-insensitive, because EVM addresses are: the mixed case in a
+    checksummed address carries a checksum, not identity, and an address
+    copied from an explorer will not match one from an RPC response
+    unless both are folded.
+    """
+    if not address:
+        return False
+    if address in NATIVE_MINTS:
+        return True
+    return address.lower() in {m.lower() for m in NATIVE_MINTS}
+
+
 def transaction_id_label(chain: Chain = DEFAULT_CHAIN) -> str:
     """What this chain calls a transaction identifier.
 

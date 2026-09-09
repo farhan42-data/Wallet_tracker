@@ -1,0 +1,220 @@
+"""Minimal EVM JSON-RPC client for Robinhood Chain.
+
+PHASE 1 OF THE ROBINHOOD CHAIN MIGRATION. Read-only: this module fetches
+and decodes, and has no way to sign or send anything.
+
+WHY NOT web3.py
+
+The dependency is large, brings its own async story, and this needs six
+methods. The existing Solana stack talks raw JSON-RPC over httpx for the
+same reason; matching that keeps one HTTP client, one timeout policy and
+one retry story in the process rather than two.
+
+WHAT THIS DELIBERATELY CANNOT DO
+
+Plain EVM RPC has no "list this wallet's transactions". Ethereum nodes
+index by block and by log topic, not by sender — `eth_getLogs` finds
+events a wallet was a *party* to, not transactions it *sent*, and the
+public endpoint caps block ranges. Wallet history needs an indexer
+(Alchemy's transfers API, or Bitquery).
+
+That gap is reported as an explicit unsupported-operation error rather
+than an empty list, because an empty list is indistinguishable from "the
+wallet did nothing" and would silently mean the system had no history to
+score a wallet on.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from app.core.logging import get_logger, safe_error
+
+logger = get_logger(__name__)
+
+#: Public endpoints from the chain's own documentation. Rate-limited and
+#: explicitly "not recommended for production" — fine for development
+#: and for the read-only verification this phase exists to do. A
+#: production deployment sets an Alchemy URL instead.
+PUBLIC_RPC = {
+    "mainnet": "https://rpc.mainnet.chain.robinhood.com",
+    "testnet": "https://rpc.testnet.chain.robinhood.com",
+}
+
+#: keccak256("Transfer(address,address,uint256)")
+TRANSFER_TOPIC = (
+    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+)
+
+#: Swap events across the Uniswap versions live on this chain. Presence
+#: of ANY of these in a receipt is what makes a transaction a swap; which
+#: one it was becomes the `venue` label.
+SWAP_TOPICS = {
+    "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f":
+        "UNISWAP_V4",
+    "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67":
+        "UNISWAP_V3",
+    "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822":
+        "UNISWAP_V2",
+}
+
+#: `decimals()` selector — first 4 bytes of keccak256("decimals()").
+_DECIMALS_SELECTOR = "0x313ce567"
+
+#: EVM native units. 18 decimals, against Solana's 9. This constant is
+#: the ONLY place that difference is expressed on this side: everything
+#: above the provider boundary works in floats of native units, which is
+#: decimals-agnostic by construction.
+WEI_PER_ETH = 10 ** 18
+
+_TIMEOUT = 20.0
+
+
+class RpcError(RuntimeError):
+    """The node answered, and the answer was an error."""
+
+
+class UnsupportedOperation(NotImplementedError):
+    """This chain's RPC genuinely cannot answer that.
+
+    Distinct from "not written yet" and from an empty result. An empty
+    list would read as "the wallet did nothing", which is the wrong
+    thing to believe about a wallet whose history we simply cannot see.
+    """
+
+
+def to_checksum_lower(address: Optional[str]) -> Optional[str]:
+    """Lowercase an address for comparison.
+
+    EVM addresses are case-insensitive; the mixed case in a checksummed
+    address carries a checksum, not identity. Comparing two addresses
+    without normalising is a bug that hides until someone pastes one
+    from an explorer.
+    """
+    return address.lower() if address else None
+
+
+def topic_to_address(topic: str) -> str:
+    """An indexed address topic is 32 bytes; the address is the last 20."""
+    return "0x" + topic[-40:]
+
+
+def _to_int(value: Optional[str]) -> int:
+    if value in (None, "", "0x"):
+        return 0
+    return int(value, 16)
+
+
+def _to_signed_int(value: int, bits: int = 256) -> int:
+    """Two's-complement. Uniswap amounts are signed — negative means out."""
+    limit = 1 << (bits - 1)
+    return value - (1 << bits) if value >= limit else value
+
+
+class EvmRpcClient:
+    """Thin JSON-RPC caller. One client, reused across calls."""
+
+    def __init__(self, url: str, timeout: float = _TIMEOUT):
+        self.url = url
+        self._timeout = timeout
+        self._client: Optional[httpx.AsyncClient] = None
+        self._id = 0
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=self._timeout)
+        return self._client
+
+    async def close(self) -> None:
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+
+    async def call(self, method: str, params: List[Any]) -> Any:
+        """One JSON-RPC call. Raises `RpcError` on an error response."""
+        self._id += 1
+        client = await self._get_client()
+        resp = await client.post(
+            self.url,
+            json={
+                "jsonrpc": "2.0", "id": self._id,
+                "method": method, "params": params,
+            },
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        if "error" in body:
+            raise RpcError(
+                f"{method} failed: {body['error'].get('message', body['error'])}"
+            )
+        return body.get("result")
+
+    async def batch(self, calls: List[tuple]) -> List[Any]:
+        """Several calls concurrently.
+
+        A transaction needs its receipt and its block as well as itself;
+        issuing those in sequence against a ~1s link costs three round
+        trips for one answer.
+        """
+        results = await asyncio.gather(
+            *(self.call(m, p) for m, p in calls), return_exceptions=True,
+        )
+        out = []
+        for r in results:
+            if isinstance(r, BaseException):
+                logger.warning("RPC call in batch failed", error=safe_error(r))
+                out.append(None)
+            else:
+                out.append(r)
+        return out
+
+    # ── The handful of methods this phase needs ─────────────────────
+
+    async def chain_id(self) -> int:
+        return _to_int(await self.call("eth_chainId", []))
+
+    async def block_number(self) -> int:
+        return _to_int(await self.call("eth_blockNumber", []))
+
+    async def get_transaction(self, tx_hash: str) -> Optional[dict]:
+        return await self.call("eth_getTransactionByHash", [tx_hash])
+
+    async def get_receipt(self, tx_hash: str) -> Optional[dict]:
+        return await self.call("eth_getTransactionReceipt", [tx_hash])
+
+    async def get_block(self, block: str, full: bool = False) -> Optional[dict]:
+        return await self.call("eth_getBlockByNumber", [block, full])
+
+    async def get_balance(self, address: str) -> int:
+        """Native balance in wei."""
+        return _to_int(await self.call("eth_getBalance", [address, "latest"]))
+
+    async def get_token_decimals(self, token: str) -> Optional[int]:
+        """ERC-20 `decimals()`, or None if the contract does not answer.
+
+        None rather than a default of 18. Assuming 18 for a token that
+        actually uses 6 misreports the amount by a factor of a trillion,
+        and this value scales a number the system may later trade on.
+        """
+        try:
+            raw = await self.call(
+                "eth_call",
+                [{"to": token, "data": _DECIMALS_SELECTOR}, "latest"],
+            )
+        except (RpcError, httpx.HTTPError) as exc:
+            logger.warning(
+                "decimals() call failed", token=token, error=safe_error(exc),
+            )
+            return None
+        if raw in (None, "", "0x"):
+            return None
+        try:
+            value = int(raw, 16)
+        except ValueError:
+            return None
+        # A sane ERC-20 is 0-36. Anything else means we decoded something
+        # that was not a decimals() return.
+        return value if 0 <= value <= 36 else None
