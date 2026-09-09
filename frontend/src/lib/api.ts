@@ -389,7 +389,13 @@ export interface WalletChainHoldings {
   sol_balance: number | null;
   /** null when the chain read failed — not zero, which would mean empty. */
   token_count: number | null;
-  tokens: { mint: string; amount: number; decimals: number }[];
+  tokens: {
+    mint: string;
+    amount: number;
+    decimals: number;
+    /** null when the token is unnamed or its symbol was unrenderable. */
+    symbol: string | null;
+  }[];
   fetched_at: string | null;
   error: string | null;
 }

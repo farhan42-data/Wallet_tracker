@@ -306,13 +306,24 @@ async def get_open_positions(db: AsyncSession = Depends(get_db)):
         .order_by(PaperPosition.entry_time.desc())
     )).scalars().all()
 
+    # Names, not just mints. `PaperPosition.token_symbol` is NULL on
+    # every row — nothing in the pipeline learns a symbol from a swap —
+    # so it is resolved here and the stored column is used only as a
+    # fallback for anything the resolver could not name.
+    from app.services.tokens.metadata import resolve_tokens
+
+    symbols = await resolve_tokens(db, [p.token_address for p in positions])
+
     return {
         "positions": [
             {
                 "id": str(p.id),
                 "mode": "PAPER",
                 "token_address": p.token_address,
-                "token_symbol": p.token_symbol,
+                "token_symbol": (
+                    (symbols.get(p.token_address) or {}).get("symbol")
+                    or p.token_symbol
+                ),
                 "source_wallet_address": p.source_wallet_address,
                 "entry_price_sol": p.entry_price_sol,
                 "quantity": p.quantity,
@@ -428,6 +439,10 @@ async def get_recent_decisions(
     )
     rows = result.all()
 
+    from app.services.tokens.metadata import resolve_tokens
+
+    symbols = await resolve_tokens(db, [s.token_address for _d, s in rows])
+
     return {
         # What COPY actually requires, sent alongside the rows so the UI
         # explains the rule instead of showing a bare number. A reader
@@ -449,7 +464,10 @@ async def get_recent_decisions(
                 "signal_id": str(d.signal_id),
                 "wallet_address": s.wallet_address,
                 "token_address": s.token_address,
-                "token_symbol": s.token_symbol,
+                "token_symbol": (
+                    (symbols.get(s.token_address) or {}).get("symbol")
+                    or s.token_symbol
+                ),
                 "side": s.side,
                 "outcome": d.outcome.value if hasattr(d.outcome, "value") else d.outcome,
                 "copy_score": d.copy_score,

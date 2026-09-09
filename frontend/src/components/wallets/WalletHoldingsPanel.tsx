@@ -106,7 +106,10 @@ export function WalletHoldingsPanel({ walletId }: { walletId: string }) {
                 title={`${t.mint} — click to copy`}
                 className="rounded bg-[var(--bg-card)] px-2 py-1 font-mono text-[11px] hover:text-[var(--accent-blue)]"
               >
-                {t.mint.slice(0, 6)}…{t.mint.slice(-4)}{" "}
+                {/* Symbol is a LABEL; the mint is the identity. Anyone
+                    can name a token "USDT", so the address stays on the
+                    tooltip and the copy action, always. */}
+                {t.symbol ?? `${t.mint.slice(0, 6)}…${t.mint.slice(-4)}`}{" "}
                 <span className="text-[var(--text-muted)]">
                   {t.amount.toLocaleString(undefined, {
                     maximumFractionDigits: 4,

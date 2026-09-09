@@ -889,6 +889,19 @@ async def get_wallet_holdings(
     # means the exit was missed — worth surfacing rather than hiding.
     held_mints = {t.mint for t in chain.tokens}
 
+    # One resolve for everything on this panel: what the wallet holds on
+    # chain, what we think it holds, and what it recently closed.
+    from app.services.tokens.metadata import resolve_tokens
+
+    symbols = await resolve_tokens(db, [
+        *(t.mint for t in chain.tokens),
+        *(t.token_address for t in open_rows),
+        *(t.token_address for t in closed_rows),
+    ])
+
+    def _sym(mint, stored=None):
+        return (symbols.get(mint) or {}).get("symbol") or stored
+
     return {
         "wallet_id": str(wallet.id),
         "address": wallet.address,
@@ -896,11 +909,17 @@ async def get_wallet_holdings(
             wallet.status.value
             if isinstance(wallet.status, WalletStatus) else wallet.status
         ),
-        "chain": chain.as_dict(),
+        "chain": {
+            **chain.as_dict(),
+            "tokens": [
+                {**t.as_dict(), "symbol": _sym(t.mint)}
+                for t in chain.tokens
+            ],
+        },
         "open_positions": [
             {
                 "token_address": t.token_address,
-                "token_symbol": t.token_symbol,
+                "token_symbol": _sym(t.token_address, t.token_symbol),
                 "entry_time": (
                     t.entry_time.isoformat() if t.entry_time else None
                 ),
@@ -921,7 +940,7 @@ async def get_wallet_holdings(
         "recent_closed": [
             {
                 "token_address": t.token_address,
-                "token_symbol": t.token_symbol,
+                "token_symbol": _sym(t.token_address, t.token_symbol),
                 "entry_time": (
                     t.entry_time.isoformat() if t.entry_time else None
                 ),

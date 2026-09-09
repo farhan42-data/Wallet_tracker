@@ -516,6 +516,18 @@ async def fetch_activity(
             "status": _status_for(s, d, order, live),
         })
 
+    # Names for the mints on this page, applied after the loop so the
+    # lookup is ONE call for the whole feed rather than one per row.
+    # `Signal.token_symbol` is NULL on every row, so the stored value is
+    # only a fallback for anything the resolver could not name.
+    from app.services.tokens.metadata import resolve_tokens
+
+    symbols = await resolve_tokens(db, [e.get("token") for e in events])
+    for e in events:
+        resolved = (symbols.get(e.get("token")) or {}).get("symbol")
+        if resolved:
+            e["token_symbol"] = resolved
+
     return {
         "events": events,
         "total_returned": len(events),
