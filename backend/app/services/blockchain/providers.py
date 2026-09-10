@@ -175,8 +175,31 @@ class BlockchainDataProvider(ABC):
         ...
 
     @abstractmethod
-    async def get_transaction(self, signature: str) -> ParsedTransaction | None:
-        """Fetch and parse a single transaction."""
+    async def get_transaction(
+        self,
+        signature: str,
+        wallet_address: str | None = None,
+    ) -> ParsedTransaction | None:
+        """Fetch and parse a single transaction.
+
+        `wallet_address` is not optional in spirit — WITHOUT IT NO
+        IMPLEMENTATION CAN CLASSIFY A SWAP. Both chains compute net asset
+        flows from the perspective of one wallet, so "was this a buy or a
+        sell" is not a question about a transaction, it is a question
+        about a transaction AND a party to it.
+
+        It was absent from this interface entirely, which meant a caller
+        holding the abstract type could not ask the question the
+        interface exists to answer, and each implementation grew its own
+        out-of-band way to pass the wallet. On Solana that took the shape
+        of fetching first and re-parsing afterwards — and the durable
+        inbox once forgot the second step, so every real swap was
+        classified AMBIGUOUS and the copy loop could not trade at all.
+
+        Optional in the signature only so that callers which genuinely
+        want the unattributed view (raw evidence, a status check) can
+        omit it and get a transaction with `is_swap=False`.
+        """
         ...
 
     @abstractmethod

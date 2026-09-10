@@ -142,6 +142,94 @@ class TestEvmValidation:
         assert EVM_CHAIN_IDS["robinhood-testnet"] == 46630
 
 
+class TestNativeAssetCaseHandling:
+    """Found by auditing phase 1, and it was a real hole.
+
+    The first version folded case for BOTH chains. Base58 is
+    case-SENSITIVE, so `so111…` is a different, equally valid Solana
+    address from `So111…` — and the function reported both as the native
+    asset. On a chain full of deliberately confusable tokens that is a
+    classification an attacker can choose: a token minted at a
+    case-variant address would have had its trades read as native-asset
+    legs, inverting BUY and SELL.
+    """
+
+    SOL = "So11111111111111111111111111111111111111112"
+    WETH = "0x0bd7d308f8e1639fab988df18a8011f41eacad73"
+
+    def test_the_real_wrapped_sol_is_native(self):
+        from app.services.blockchain.chains import is_native_asset
+        assert is_native_asset(self.SOL) is True
+
+    @pytest.mark.parametrize("variant", ["lower", "upper"])
+    def test_a_case_variant_of_wrapped_sol_is_NOT_native(self, variant):
+        from app.services.blockchain.chains import is_native_asset
+        addr = getattr(self.SOL, variant)()
+        assert addr != self.SOL
+        assert is_native_asset(addr) is False, (
+            f"{addr[:12]}… was reported as the native asset. Base58 is "
+            f"case-sensitive: this is a DIFFERENT address, and treating "
+            f"it as wrapped SOL lets a confusable token be classified as "
+            f"a native-asset leg."
+        )
+
+    @pytest.mark.parametrize("variant", [
+        "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
+        "0x0BD7D308F8E1639FAB988DF18A8011F41EACAD73",
+        "0X0bd7d308f8e1639fab988df18a8011f41eacad73",
+    ])
+    def test_evm_case_and_prefix_all_resolve(self, variant):
+        """EVM case carries a checksum, not identity — all the same account."""
+        from app.services.blockchain.chains import is_native_asset
+        assert is_native_asset(variant) is True
+
+    def test_validator_and_native_check_agree_on_0X(self):
+        """Two functions must not disagree about the same address.
+
+        `validate_address` rejected `0X…` while `is_native_asset`
+        accepted it — the kind of split that produces a token which is
+        simultaneously invalid and native.
+        """
+        from app.services.blockchain.chains import (
+            Chain, is_native_asset, validate_address,
+        )
+        addr = "0X0bd7d308f8e1639fab988df18a8011f41eacad73"
+        assert validate_address(addr, Chain.ROBINHOOD)[0] is True
+        assert is_native_asset(addr) is True
+
+
+class TestTheInterfaceCanExpressWalletContext:
+    """The ABC had no wallet parameter at all.
+
+    Both chains classify a swap from ONE WALLET'S net asset flows, so a
+    caller holding the abstract type could not ask the question the
+    interface exists to answer. Each implementation then grew its own
+    out-of-band way to pass the wallet — and on Solana the durable inbox
+    once forgot that second step, so every real swap was classified
+    AMBIGUOUS and the copy loop could not trade.
+    """
+
+    def test_every_implementation_accepts_a_wallet(self):
+        import inspect
+
+        from app.services.blockchain.helius_provider import HeliusProvider
+        from app.services.blockchain.providers import BlockchainDataProvider
+        from app.services.blockchain.robinhood_provider import (
+            RobinhoodProvider,
+        )
+
+        for cls in (BlockchainDataProvider, HeliusProvider, RobinhoodProvider):
+            params = inspect.signature(cls.get_transaction).parameters
+            assert "wallet_address" in params, (
+                f"{cls.__name__}.get_transaction cannot be told whose swap "
+                f"it is, so it cannot classify one."
+            )
+            assert params["wallet_address"].default is None, (
+                f"{cls.__name__} must default to None so the unattributed "
+                f"view stays available and existing callers are unchanged."
+            )
+
+
 class TestVocabulary:
     def test_native_symbol_per_chain(self):
         assert native_symbol(Chain.SOLANA) == "SOL"

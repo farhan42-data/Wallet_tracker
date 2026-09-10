@@ -142,8 +142,23 @@ class HeliusProvider(BlockchainDataProvider):
                 return
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=1, max=10))
-    async def get_transaction(self, signature: str) -> ParsedTransaction | None:
-        """Fetch a single parsed transaction."""
+    async def get_transaction(
+        self,
+        signature: str,
+        wallet_address: str | None = None,
+    ) -> ParsedTransaction | None:
+        """Fetch a single parsed transaction.
+
+        Pass `wallet_address` to get swap fields. Without it the result
+        has `is_swap=False` and empty swap fields, because net asset
+        flows are computed for a wallet and there is no wallet to
+        compute them for — the same rule the Robinhood provider follows.
+
+        Existing callers omit it and then call
+        `_parse_helius_transaction(raw, wallet)` themselves, which is
+        why the parameter defaults to None and that two-step path still
+        behaves exactly as before.
+        """
         client = await self._get_client()
 
         url = f"{self.base_url}/transactions"
@@ -157,7 +172,7 @@ class HeliusProvider(BlockchainDataProvider):
         if not txs:
             return None
 
-        return self._parse_helius_transaction(txs[0])
+        return self._parse_helius_transaction(txs[0], wallet_address)
 
     async def validate_address(self, address: str) -> bool:
         """Validate a Solana address by checking it on-chain."""

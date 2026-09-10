@@ -57,6 +57,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
+import httpx
+
 from app.core.logging import get_logger, safe_error
 from app.services.blockchain.chains import Chain, validate_address
 from app.services.blockchain.evm_rpc import (
@@ -127,7 +129,7 @@ class RobinhoodProvider(BlockchainDataProvider):
                 ("eth_getTransactionByHash", [signature]),
                 ("eth_getTransactionReceipt", [signature]),
             ])
-        except (RpcError, Exception) as exc:            # noqa: BLE001
+        except (RpcError, httpx.HTTPError) as exc:
             logger.warning(
                 "Transaction fetch failed",
                 tx=signature[:18], error=safe_error(exc),

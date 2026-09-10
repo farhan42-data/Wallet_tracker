@@ -154,7 +154,7 @@ def _validate_evm(address: str) -> Tuple[bool, Optional[str]]:
     a user copies one. Mixed case is preserved rather than normalised so
     a caller that wants to verify the checksum still can.
     """
-    if not address.startswith("0x"):
+    if not address[:2].lower() == "0x":
         return False, (
             "An EVM address starts with 0x — this one does not. If you "
             "have pasted a Solana address, note that this deployment is "
@@ -203,19 +203,38 @@ NATIVE_MINTS = {
 }
 
 
+#: Precomputed once. Rebuilding a set inside a function called for every
+#: classification is avoidable work on a hot path.
+_NATIVE_EVM_LOWER = {m.lower() for m in NATIVE_MINTS if m.startswith("0x")}
+_NATIVE_EXACT = {m for m in NATIVE_MINTS if not m.startswith("0x")}
+
+
 def is_native_asset(address: Optional[str]) -> bool:
     """Is this the native asset of some supported chain?
 
-    Case-insensitive, because EVM addresses are: the mixed case in a
-    checksummed address carries a checksum, not identity, and an address
-    copied from an explorer will not match one from an RPC response
-    unless both are folded.
+    CASE HANDLING DIFFERS BY CHAIN, AND MUST.
+
+    EVM addresses are case-insensitive — the mixed case in a checksummed
+    address carries a checksum, not identity — so `0xABC…` and `0xabc…`
+    are the same account, and an address copied from an explorer will
+    not match one from an RPC response unless both are folded.
+
+    Base58 is CASE-SENSITIVE. `So111…` and `so111…` are two different,
+    equally valid Solana addresses. Folding case there was a real bug in
+    the first version of this function: it reported a case-variant of the
+    wrapped-SOL mint as the native asset, which on a chain full of
+    deliberately confusable tokens is a classification an attacker can
+    choose. A token minted at a case-variant address would have had its
+    trades read as native-asset legs, inverting BUY/SELL.
+
+    So EVM folds and Solana does not.
     """
     if not address:
         return False
-    if address in NATIVE_MINTS:
+    if address in _NATIVE_EXACT:
         return True
-    return address.lower() in {m.lower() for m in NATIVE_MINTS}
+    lowered = address.lower()
+    return lowered.startswith("0x") and lowered in _NATIVE_EVM_LOWER
 
 
 def transaction_id_label(chain: Chain = DEFAULT_CHAIN) -> str:

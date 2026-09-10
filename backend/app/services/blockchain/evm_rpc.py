@@ -72,6 +72,12 @@ WEI_PER_ETH = 10 ** 18
 
 _TIMEOUT = 20.0
 
+#: Retry budget for a rate-limited public endpoint. Three attempts with
+#: doubling delay bounds the worst case at ~1.5s of waiting, which is
+#: tolerable on a path where the alternative is dropping a trade.
+_MAX_ATTEMPTS = 3
+_RETRY_BASE_DELAY = 0.5
+
 
 class RpcError(RuntimeError):
     """The node answered, and the answer was an error."""
@@ -108,12 +114,6 @@ def _to_int(value: Optional[str]) -> int:
     return int(value, 16)
 
 
-def _to_signed_int(value: int, bits: int = 256) -> int:
-    """Two's-complement. Uniswap amounts are signed — negative means out."""
-    limit = 1 << (bits - 1)
-    return value - (1 << bits) if value >= limit else value
-
-
 class EvmRpcClient:
     """Thin JSON-RPC caller. One client, reused across calls."""
 
@@ -134,23 +134,55 @@ class EvmRpcClient:
         self._client = None
 
     async def call(self, method: str, params: List[Any]) -> Any:
-        """One JSON-RPC call. Raises `RpcError` on an error response."""
+        """One JSON-RPC call, with backoff on rate limiting.
+
+        The chain's own documentation calls the public endpoint
+        "rate-limited and not recommended for production", and parsing a
+        single swap costs several calls — transaction, receipt, block,
+        and a `decimals()` per token. Without backoff a burst of those
+        turns into a 429 and a lost transaction, which on the listener
+        path would be a missed trade rather than a slow one.
+
+        Retries only on 429 and 5xx. A 4xx that is not 429 means the
+        request was wrong and repeating it will not help.
+        """
         self._id += 1
         client = await self._get_client()
-        resp = await client.post(
-            self.url,
-            json={
-                "jsonrpc": "2.0", "id": self._id,
-                "method": method, "params": params,
-            },
+        payload = {
+            "jsonrpc": "2.0", "id": self._id,
+            "method": method, "params": params,
+        }
+
+        delay = _RETRY_BASE_DELAY
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(_MAX_ATTEMPTS):
+            try:
+                resp = await client.post(self.url, json=payload)
+            except httpx.HTTPError as exc:
+                last_exc = exc
+            else:
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    last_exc = RpcError(
+                        f"{method}: HTTP {resp.status_code} from the node"
+                    )
+                else:
+                    resp.raise_for_status()
+                    body = resp.json()
+                    if "error" in body:
+                        raise RpcError(
+                            f"{method} failed: "
+                            f"{body['error'].get('message', body['error'])}"
+                        )
+                    return body.get("result")
+
+            if attempt < _MAX_ATTEMPTS - 1:
+                await asyncio.sleep(delay)
+                delay *= 2
+
+        raise RpcError(
+            f"{method} failed after {_MAX_ATTEMPTS} attempts: {last_exc}"
         )
-        resp.raise_for_status()
-        body = resp.json()
-        if "error" in body:
-            raise RpcError(
-                f"{method} failed: {body['error'].get('message', body['error'])}"
-            )
-        return body.get("result")
 
     async def batch(self, calls: List[tuple]) -> List[Any]:
         """Several calls concurrently.
