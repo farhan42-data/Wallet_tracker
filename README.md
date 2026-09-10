@@ -137,11 +137,11 @@ Dashboard at `http://localhost:3000`, API docs at `http://localhost:8000/docs`.
 
 ```bash
 cd backend
-pytest tests/unit          # 1877 tests, no network
+pytest tests/unit          # 1895 tests, no network
 pytest tests/integration   # 343 tests, needs a database
 ```
 
-**2220 tests, on Python 3.12** — the version CI and the Dockerfile use.
+**2238 tests, on Python 3.12** — the version CI and the Dockerfile use.
 Running them on 3.9 passes too but proves less: the pins were once declared
 "3.9 compatible" while production ran 3.12, and `pandas 2.0.3` has no 3.12
 wheel at all.
@@ -453,7 +453,7 @@ pipeline.
 | 0 — chain-neutral seam | **done** |
 | 1 — read-only EVM provider | **done** |
 | 2 — wallet history | **done** — no indexer needed |
-| 3 — listener | not started |
+| 3 — listener | **done** — polling live, WSS ready |
 | 4 — paper trading on Robinhood Chain | not started |
 | 5-8 — routing, signer, live, recalibration | not started |
 
@@ -521,6 +521,42 @@ a noisy one.
 
 ERC-20 balance enumeration still returns native balance only. EVM has no
 "enumerate my tokens" call, unlike Solana's token accounts.
+
+### Phase 3: real-time detection
+
+Verified live on mainnet — **four real trades detected in 28 seconds**,
+each carrying `REAL_EXTERNAL` provenance and handed to the same durable
+receive boundary the Solana listener uses. The listener does one thing:
+detect, and hand the fact over. Claiming, leasing, fencing, parsing,
+deciding and executing already exist and never learn which chain
+produced the row.
+
+**The documented WebSocket is not what it looks like.**
+`wss://feed.mainnet.chain.robinhood.com` is an *Arbitrum sequencer
+feed*, not JSON-RPC. Probed directly: it ignores `eth_subscribe` and
+pushes frames whose `blockNumber` is the **L1** block and whose `l2Msg`
+is a base64, batched, Arbitrum-encoded blob. Extracting transactions
+from it means reimplementing a meaningful part of an Arbitrum node.
+
+So there are two transports:
+
+| Transport | Needs | Latency |
+|---|---|---|
+| **Polling** (default) | nothing | ~1 block |
+| **WebSocket** `eth_subscribe` | a provider endpoint, e.g. Alchemy | push |
+
+Polling is the default deliberately: requiring an API key before
+anything could be demonstrated would have made this phase unverifiable.
+Set a WebSocket URL and it upgrades.
+
+Detection uses the same ERC-20 topic filters as the history scan, so a
+wallet's backfill and its live feed cannot disagree about what counts as
+a trade. Two details are load-bearing: scans re-read a few blocks
+(`POLL_OVERLAP_BLOCKS`) because a skipped block is a missed trade that
+nothing recovers, while a repeated one is free — and a detection is only
+counted as received once the boundary confirms it, because the Solana
+listener once recorded events locally first and a swallowed exception
+consumed them permanently.
 
 ## Status
 
