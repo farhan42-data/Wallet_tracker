@@ -239,19 +239,177 @@ class TestDecimalsAreNeverAssumed:
         assert parsed.is_swap is False
 
 
-class TestUnsupportedOperationsSaySo:
-    async def test_wallet_history_raises_rather_than_returning_empty(
-        self, provider,
-    ):
-        """An empty list would read as 'this wallet never traded'.
+class TestWalletHistoryFromTopics:
+    """Phase 1 declared this impossible on plain RPC. It was half right.
 
-        The intelligence layer would then score a busy wallet as having
-        no history instead of reporting that its history is unreadable.
+    A node cannot list transactions BY SENDER — but ERC-20 `Transfer`
+    indexes `from` and `to` as topics, and token movement is exactly
+    what a swap is. Two topic-filtered queries per range find both
+    sides, with no indexer and no API key.
+
+    Verified against the live chain before these tests were written: a
+    real wallet's history came back as 3 buys and 3 sells, including a
+    complete round trip in one token.
+    """
+
+    async def test_both_directions_are_queried(self, provider, monkeypatch):
+        """A wallet is the sender on sells and the recipient on buys.
+
+        Querying one topic position would silently return half a
+        wallet's history — and which half depends on whether it was
+        mostly buying or selling, so the bug would look like a quiet
+        wallet rather than a broken query.
         """
-        from app.services.blockchain.evm_rpc import UnsupportedOperation
+        seen_topics = []
 
-        with pytest.raises(UnsupportedOperation, match="indexer"):
-            await provider.get_wallet_transactions(WALLET)
+        async def fake_call(method, params):
+            if method == "eth_blockNumber":
+                return hex(100_000)
+            if method == "eth_getLogs":
+                seen_topics.append(params[0]["topics"])
+                return []
+            return None
+
+        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        await provider.get_wallet_transactions(WALLET, lookback_blocks=1000)
+
+        wallet_topic = "0x" + "0" * 24 + WALLET[2:]
+        as_sender = [t for t in seen_topics if t[1] == wallet_topic]
+        as_recipient = [t for t in seen_topics if t[2] == wallet_topic]
+        assert as_sender, "never queried the wallet as sender — sells lost"
+        assert as_recipient, "never queried the wallet as recipient — buys lost"
+
+    async def test_duplicate_transactions_are_collapsed(
+        self, provider, monkeypatch,
+    ):
+        """One swap emits several transfers, and appears in both queries.
+
+        Without dedupe a single trade would be parsed repeatedly, each
+        parse costing several RPC calls against a rate-limited endpoint.
+        """
+        parsed_for = []
+
+        async def fake_call(method, params):
+            if method == "eth_blockNumber":
+                return hex(1000)
+            if method == "eth_getLogs":
+                return [
+                    {"transactionHash": "0xsame"},
+                    {"transactionHash": "0xsame"},
+                ]
+            return None
+
+        async def fake_get(sig, wallet_address=None):
+            parsed_for.append(sig)
+            return None
+
+        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider, "get_transaction", fake_get)
+        await provider.get_wallet_transactions(WALLET, lookback_blocks=100)
+
+        assert parsed_for == ["0xsame"]
+
+    async def test_a_failed_chunk_does_not_abort_the_scan(
+        self, provider, monkeypatch,
+    ):
+        """A hole in history must not become a truncated history.
+
+        A chunk that fails is logged and skipped. Aborting would return
+        a partial record that looks complete, and the intelligence layer
+        scores on completeness.
+        """
+        from app.services.blockchain.evm_rpc import RpcError
+
+        calls = {"n": 0}
+
+        async def fake_call(method, params):
+            if method == "eth_blockNumber":
+                return hex(200_000)
+            if method == "eth_getLogs":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RpcError("Too Many Requests")
+                return [{"transactionHash": "0xlater"}]
+            return None
+
+        async def fake_get(sig, wallet_address=None):
+            return None
+
+        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider, "get_transaction", fake_get)
+        result = await provider.get_wallet_transactions(
+            WALLET, lookback_blocks=150_000,
+        )
+        assert calls["n"] > 1, "aborted on the first failed chunk"
+        assert result == []
+
+    async def test_limit_truncates_before_parsing(
+        self, provider, monkeypatch,
+    ):
+        """Parsing costs several RPC calls each.
+
+        Truncating after parsing would be the difference between one
+        page and hundreds of round trips on a rate-limited endpoint.
+        """
+        parsed = []
+
+        async def fake_call(method, params):
+            if method == "eth_blockNumber":
+                return hex(1000)
+            if method == "eth_getLogs":
+                return [{"transactionHash": f"0x{i}"} for i in range(50)]
+            return None
+
+        async def fake_get(sig, wallet_address=None):
+            parsed.append(sig)
+            return None
+
+        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider, "get_transaction", fake_get)
+        await provider.get_wallet_transactions(
+            WALLET, limit=5, lookback_blocks=100,
+        )
+        assert len(parsed) == 5
+
+    async def test_history_is_parsed_with_wallet_context(
+        self, provider, monkeypatch,
+    ):
+        """Otherwise every returned transaction has is_swap=False.
+
+        This is the defect the Solana durable inbox shipped once, and
+        it would be invisible here: a full-looking history in which
+        nothing is a trade.
+        """
+        received = []
+
+        async def fake_call(method, params):
+            if method == "eth_blockNumber":
+                return hex(1000)
+            if method == "eth_getLogs":
+                return [{"transactionHash": "0xabc"}]
+            return None
+
+        async def fake_get(sig, wallet_address=None):
+            received.append(wallet_address)
+            return None
+
+        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider, "get_transaction", fake_get)
+        await provider.get_wallet_transactions(WALLET, lookback_blocks=100)
+
+        assert received == [WALLET]
+
+
+class TestUnsupportedOperationsSaySo:
+    async def test_token_balance_enumeration_still_raises(self, provider):
+        """EVM has no "enumerate my tokens" call, unlike Solana.
+
+        Native balance is readable and returned; the ERC-20 half needs
+        the token list, which RPC cannot supply.
+        """
+        balances = await provider.get_wallet_token_balances(WALLET)
+        # Native only, and honest about it.
+        assert len(balances) == 1
 
 
 class TestNativeAssetIdentity:

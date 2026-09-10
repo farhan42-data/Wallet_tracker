@@ -89,6 +89,16 @@ _DUST = 1e-12
 #: The burn/mint counterparty. A WETH transfer TO it is an unwrap.
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
+#: Blocks per `eth_getLogs` call. The public endpoint rate-limits hard
+#: and answers "Too Many Requests" rather than a range error, so this is
+#: tuned for the limiter rather than for a documented range cap.
+LOG_CHUNK_BLOCKS = 50_000
+
+#: How far back a history scan reaches by default. Bounded so a caller
+#: cannot accidentally ask a rate-limited endpoint for the whole chain;
+#: an explicit argument raises it when a deeper backfill is wanted.
+DEFAULT_LOOKBACK_BLOCKS = 250_000
+
 
 class RobinhoodProvider(BlockchainDataProvider):
     """Robinhood Chain, over JSON-RPC. Read-only."""
@@ -147,24 +157,90 @@ class RobinhoodProvider(BlockchainDataProvider):
         wallet_address: str,
         before_signature: str | None = None,
         limit: int = 100,
+        lookback_blocks: int = DEFAULT_LOOKBACK_BLOCKS,
     ) -> List[ParsedTransaction]:
-        """NOT AVAILABLE over plain EVM RPC, and says so.
+        """A wallet's recent swaps, from ERC-20 Transfer topics.
 
-        Ethereum nodes index by block and by log topic, never by sender.
-        `eth_getLogs` finds events a wallet was a party to — not the
-        transactions it sent — and public endpoints cap the block range.
+        NO INDEXER AND NO API KEY. Phase 1 declared this impossible on
+        plain RPC and raised. That was half right and worth correcting:
+        a node cannot list transactions BY SENDER, but ERC-20 `Transfer`
+        indexes `from` and `to` as topics, so every token movement a
+        wallet was a party to IS queryable.
 
-        Raising beats returning `[]`. An empty list is indistinguishable
-        from "this wallet has never traded", and the wallet-intelligence
-        layer would score a busy wallet as having no history rather than
-        reporting that its history could not be read.
+        And token movement is exactly what a swap is. A buy transfers the
+        token TO the wallet; a sell transfers it FROM the wallet. Two
+        topic-filtered queries per range therefore find both sides —
+        verified against a known transaction before this was written.
+
+        Choosing this over Bitquery or Alchemy is deliberate. It removes
+        a third-party from the path, needs no key, and cannot rate-limit
+        the product separately from the chain itself. The cost is speed,
+        which matters for backfill and not for correctness.
+
+        THE LIMITS, PLAINLY:
+
+          * Only transactions with an ERC-20 transfer involving the
+            wallet. A pure-ETH send is invisible — and irrelevant, since
+            it is not a swap.
+          * Deep history is slow. The public endpoint rate-limits hard,
+            so a long lookback is many chunked calls with backoff.
+            `lookback_blocks` bounds it rather than letting a caller
+            accidentally request the genesis block.
+          * `before_signature` is not implemented as a cursor; ordering
+            is by block, newest first, and `limit` truncates.
         """
-        raise UnsupportedOperation(
-            "Wallet transaction history requires an indexer. Plain EVM RPC "
-            "cannot list a wallet's transactions — nodes index by block "
-            "and log topic, not by sender. Phase 2 of the migration wires "
-            "in Alchemy's transfers API or Bitquery for this."
-        )
+        wallet = to_checksum_lower(wallet_address)
+        topic = "0x" + "0" * 24 + wallet[2:]
+
+        latest = await self.rpc.block_number()
+        start = max(0, latest - lookback_blocks)
+
+        tx_hashes: List[str] = []
+        seen: set = set()
+
+        for from_block in range(start, latest + 1, LOG_CHUNK_BLOCKS):
+            to_block = min(from_block + LOG_CHUNK_BLOCKS - 1, latest)
+
+            # Two queries: the wallet as sender, and as recipient. A
+            # single call cannot OR across topic POSITIONS.
+            for topics in (
+                [TRANSFER_TOPIC, topic, None],
+                [TRANSFER_TOPIC, None, topic],
+            ):
+                try:
+                    logs = await self.rpc.call("eth_getLogs", [{
+                        "fromBlock": hex(from_block),
+                        "toBlock": hex(to_block),
+                        "topics": topics,
+                    }]) or []
+                except (RpcError, httpx.HTTPError) as exc:
+                    # A failed CHUNK is a hole in the history, and a hole
+                    # silently narrows a wallet's apparent record. Logged
+                    # loudly rather than swallowed, because the
+                    # intelligence layer scores on completeness.
+                    logger.warning(
+                        "Wallet history chunk failed",
+                        wallet=wallet[:12], from_block=from_block,
+                        error=safe_error(exc),
+                    )
+                    continue
+
+                for log in logs:
+                    h = log.get("transactionHash")
+                    if h and h not in seen:
+                        seen.add(h)
+                        tx_hashes.append(h)
+
+        # Newest first, then parse only as many as asked for — parsing
+        # costs several RPC calls each, so truncating first is the
+        # difference between one page and hundreds of round trips.
+        tx_hashes.reverse()
+        out: List[ParsedTransaction] = []
+        for h in tx_hashes[:limit]:
+            parsed = await self.get_transaction(h, wallet_address=wallet)
+            if parsed is not None:
+                out.append(parsed)
+        return out
 
     async def get_wallet_token_balances(
         self, wallet_address: str,

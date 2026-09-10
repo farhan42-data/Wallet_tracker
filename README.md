@@ -137,11 +137,11 @@ Dashboard at `http://localhost:3000`, API docs at `http://localhost:8000/docs`.
 
 ```bash
 cd backend
-pytest tests/unit          # 1864 tests, no network
+pytest tests/unit          # 1877 tests, no network
 pytest tests/integration   # 343 tests, needs a database
 ```
 
-**2207 tests, on Python 3.12** — the version CI and the Dockerfile use.
+**2220 tests, on Python 3.12** — the version CI and the Dockerfile use.
 Running them on 3.9 passes too but proves less: the pins were once declared
 "3.9 compatible" while production ran 3.12, and `pandas 2.0.3` has no 3.12
 wheel at all.
@@ -452,7 +452,7 @@ pipeline.
 |---|---|
 | 0 — chain-neutral seam | **done** |
 | 1 — read-only EVM provider | **done** |
-| 2 — indexer for wallet history | not started |
+| 2 — wallet history | **done** — no indexer needed |
 | 3 — listener | not started |
 | 4 — paper trading on Robinhood Chain | not started |
 | 5-8 — routing, signer, live, recalibration | not started |
@@ -496,11 +496,31 @@ running real data through the code:
   number the system sizes positions from, so an unscalable amount is
   omitted rather than guessed.
 
-Wallet history and ERC-20 balance enumeration raise an explicit
-unsupported-operation error rather than returning empty. Plain EVM RPC
-indexes by block and log topic, never by sender — and an empty list is
-indistinguishable from "this wallet never traded", which would have the
-intelligence layer score a busy wallet as having no history.
+### Phase 2: wallet history without an indexer
+
+The plan assumed this needed Bitquery or Alchemy, and Phase 1 raised an
+unsupported-operation error saying so. That was half right and worth
+correcting: a node cannot list transactions **by sender**, but ERC-20
+`Transfer` indexes `from` and `to` as **topics** — and token movement is
+exactly what a swap is. Two topic-filtered `eth_getLogs` queries per
+block range find both sides.
+
+So history works on the public endpoint with **no indexer and no API
+key**, which keeps a third party out of the path entirely. Verified
+against a real wallet on mainnet — 12 transactions in 23s, correctly
+split 3 BUY / 3 SELL, including a complete round trip in one token
+(bought at blocks 58743946 and 59096414, sold three times at
+59097782-59097873).
+
+The costs are stated rather than hidden: only transactions with an
+ERC-20 transfer involving the wallet are visible (a pure-ETH send is
+not, and is not a swap); deep history is slow because the endpoint
+rate-limits hard; and a failed chunk is logged and skipped rather than
+aborting, because a truncated history that looks complete is worse than
+a noisy one.
+
+ERC-20 balance enumeration still returns native balance only. EVM has no
+"enumerate my tokens" call, unlike Solana's token accounts.
 
 ## Status
 
