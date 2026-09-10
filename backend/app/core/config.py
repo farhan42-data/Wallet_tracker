@@ -334,6 +334,23 @@ class Settings(BaseSettings):
     #: about different chains and must not share one setting.
     SOLANA_DEVNET_RPC_URL: str = "https://api.devnet.solana.com"
 
+    # --- Robinhood Chain (EVM) ---
+    #
+    # Empty by default, which selects the PUBLIC endpoints in
+    # `blockchain/evm_rpc.py`. Those work without a key and are
+    # documented by the chain as rate-limited and not for production, so
+    # a real deployment sets these to a provider URL.
+    #
+    # The WebSocket is the one that changes behaviour rather than just
+    # speed: unset, the listener polls; set, it uses `eth_subscribe` and
+    # detection becomes push. Note that the chain's own documented
+    # `wss://feed.*.chain.robinhood.com` is an Arbitrum SEQUENCER FEED
+    # and must NOT be used here — it does not speak JSON-RPC, so a
+    # listener pointed at it would connect, report healthy, and never
+    # detect a trade.
+    ROBINHOOD_RPC_URL: str = ""
+    ROBINHOOD_WS_URL: str = ""
+
     # --- Swap routing (Jupiter) ---
     #
     # `quote-api.jup.ag/v6` was retired and no longer resolves — a

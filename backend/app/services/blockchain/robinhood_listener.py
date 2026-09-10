@@ -92,6 +92,20 @@ POLL_OVERLAP_BLOCKS = 3
 
 MAX_BACKOFF_SECONDS = 60
 
+#: Recently accepted (wallet, tx) pairs remembered in process.
+#:
+#: A swap emits several ERC-20 Transfer logs, and the WebSocket delivers
+#: one push PER LOG — measured live, the same transaction arrived three
+#: times in four seconds. The polling path deduplicated within a scan;
+#: the push path had no equivalent, so every swap cost several redundant
+#: round trips to the receive boundary.
+#:
+#: Bounded, because an unbounded set in a process watching a busy chain
+#: is a slow memory leak. Eviction is harmless: the boundary is
+#: idempotent on (wallet, tx id), so a forgotten entry costs one wasted
+#: insert attempt, never a double trade.
+RECENT_CACHE_SIZE = 1024
+
 
 class ListenerStatus(str, PyEnum):
     """Mirrors the Solana listener's states so health reporting is one shape."""
@@ -129,6 +143,8 @@ class RobinhoodListener:
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._last_block: Optional[int] = None
+        #: Insertion-ordered, so the oldest entry is the one evicted.
+        self._recent: Dict[str, None] = {}
 
         # Reported to the health endpoint, so "is it working" is
         # answered with counters rather than a hardcoded string.
@@ -251,7 +267,6 @@ class RobinhoodListener:
         """
         for wallet in list(self._watched):
             topic = self._topic(wallet)
-            seen_in_pass: Set[str] = set()
             for topics in (
                 [TRANSFER_TOPIC, topic, None],
                 [TRANSFER_TOPIC, None, topic],
@@ -275,11 +290,7 @@ class RobinhoodListener:
                     return
 
                 for log in logs:
-                    tx_hash = log.get("transactionHash")
-                    if not tx_hash or tx_hash in seen_in_pass:
-                        continue
-                    seen_in_pass.add(tx_hash)
-                    await self._emit(tx_hash, wallet)
+                    await self._emit(log.get("transactionHash"), wallet)
 
             self.status = ListenerStatus.CONNECTED
 
@@ -366,6 +377,11 @@ class RobinhoodListener:
         if not tx_hash or not self.on_event:
             return
 
+        key = f"{wallet}:{tx_hash}"
+        if key in self._recent:
+            self.duplicate_notifications += 1
+            return
+
         event = {
             "type": "wallet_transaction",
             "signature": tx_hash,
@@ -397,6 +413,18 @@ class RobinhoodListener:
         if getattr(outcome, "duplicate", False):
             self.duplicate_notifications += 1
             return
+
+        # REMEMBERED ONLY AFTER THE BOUNDARY ACCEPTED IT.
+        #
+        # This ordering is the whole point. The Solana listener recorded
+        # a signature locally BEFORE the database confirmed it, so a
+        # swallowed exception consumed the event permanently — the
+        # listener believed it was done and never retried. Every early
+        # return above leaves the key unrecorded, so a failed acceptance
+        # is seen again on the next delivery.
+        self._recent[key] = None
+        while len(self._recent) > RECENT_CACHE_SIZE:
+            self._recent.pop(next(iter(self._recent)))
 
         self.events_received += 1
         self.last_event_at = datetime.now(timezone.utc)

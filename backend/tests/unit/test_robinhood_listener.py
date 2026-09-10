@@ -163,15 +163,15 @@ class TestScanning:
         assert any(t[1] == topic for t in queried), "sells not queried"
         assert any(t[2] == topic for t in queried), "buys not queried"
 
-    async def test_one_transaction_is_emitted_once_per_pass(
-        self, monkeypatch,
-    ):
+    async def test_one_transaction_is_emitted_once(self, monkeypatch):
         """A swap emits several Transfer logs and matches both queries.
 
-        Observed live: the same hash emitted twice in one scan. The
-        receive boundary is idempotent so this was never wrong — it was
-        a wasted database round trip per duplicate, on a path whose
-        whole design is to stay cheap enough to keep up with a chain.
+        Observed live on BOTH transports: twice in one polling scan, and
+        three times in four seconds over WebSocket, where every log
+        arrives as its own push. The receive boundary is idempotent so
+        this was never wrong — it was a wasted database round trip per
+        duplicate, on a path whose whole design is to stay cheap enough
+        to keep up with a chain.
         """
         emitted = []
 
@@ -284,3 +284,117 @@ class TestHealthIsMeasuredNotAsserted:
         ):
             assert key in h
         assert h["chain"] == "ROBINHOOD"
+
+
+class TestTheDuplicateCache:
+    """Shared by both transports, and recorded only after acceptance."""
+
+    async def test_a_repeat_is_suppressed_across_transports(self):
+        """The WebSocket path had no dedupe at all until it was measured.
+
+        The polling scan deduplicated within a pass, which said nothing
+        about pushes — and pushes are per-log, so a single swap arrived
+        three times.
+        """
+        emitted = []
+
+        async def on_event(event):
+            emitted.append(event["signature"])
+            return _Accepted()
+
+        lis = _listener(on_event)
+        await lis._emit("0xsame", WALLET)
+        await lis._emit("0xsame", WALLET)
+        await lis._emit("0xsame", WALLET)
+
+        assert emitted == ["0xsame"]
+        assert lis.duplicate_notifications == 2
+
+    async def test_the_same_transaction_for_a_DIFFERENT_wallet_still_emits(
+        self,
+    ):
+        """Two watched wallets can both be parties to one transaction.
+
+        Keying the cache on the transaction alone would silently drop
+        the second wallet's copy of a trade they genuinely made — which
+        is exactly the bug the Solana path had when it deduplicated
+        before attributing.
+        """
+        emitted = []
+
+        async def on_event(event):
+            emitted.append((event["wallet_address"], event["signature"]))
+            return _Accepted()
+
+        lis = _listener(on_event)
+        await lis._emit("0xshared", WALLET)
+        await lis._emit("0xshared", OTHER)
+
+        assert len(emitted) == 2
+
+    async def test_a_REJECTED_event_is_not_remembered(self):
+        """The ordering that the Solana listener got wrong.
+
+        Recording locally before the database confirmed meant a
+        swallowed exception consumed the event permanently: the listener
+        believed it was done and never saw it again. A failed acceptance
+        must leave no trace, so the next delivery retries.
+        """
+        attempts = []
+
+        async def flaky(event):
+            attempts.append(event["signature"])
+            if len(attempts) == 1:
+                raise RuntimeError("database unreachable")
+            return _Accepted()
+
+        lis = _listener(flaky)
+        await lis._emit("0xabc", WALLET)   # fails
+        await lis._emit("0xabc", WALLET)   # must be retried, not suppressed
+
+        assert attempts == ["0xabc", "0xabc"]
+        assert lis.events_received == 1
+        assert lis.failed_acceptances == 1
+
+    async def test_a_duplicate_reported_by_the_boundary_is_not_cached(self):
+        """The boundary already had it; we did not accept anything new."""
+        async def dupe(event):
+            return _Duplicate()
+
+        lis = _listener(dupe)
+        await lis._emit("0xabc", WALLET)
+        assert lis._recent == {}
+
+    async def test_the_cache_is_bounded(self):
+        """An unbounded set in a process watching a busy chain leaks.
+
+        Eviction is harmless: the boundary is idempotent, so a forgotten
+        entry costs one wasted insert attempt, never a double trade.
+        """
+        from app.services.blockchain.robinhood_listener import (
+            RECENT_CACHE_SIZE,
+        )
+
+        async def on_event(event):
+            return _Accepted()
+
+        lis = _listener(on_event)
+        for i in range(RECENT_CACHE_SIZE + 50):
+            await lis._emit(f"0x{i}", WALLET)
+
+        assert len(lis._recent) <= RECENT_CACHE_SIZE
+
+    async def test_eviction_is_oldest_first(self):
+        from app.services.blockchain.robinhood_listener import (
+            RECENT_CACHE_SIZE,
+        )
+
+        async def on_event(event):
+            return _Accepted()
+
+        lis = _listener(on_event)
+        await lis._emit("0xfirst", WALLET)
+        for i in range(RECENT_CACHE_SIZE + 5):
+            await lis._emit(f"0x{i}", WALLET)
+
+        assert f"{WALLET}:0xfirst" not in lis._recent

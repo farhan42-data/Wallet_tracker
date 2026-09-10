@@ -137,11 +137,11 @@ Dashboard at `http://localhost:3000`, API docs at `http://localhost:8000/docs`.
 
 ```bash
 cd backend
-pytest tests/unit          # 1895 tests, no network
+pytest tests/unit          # 1901 tests, no network
 pytest tests/integration   # 343 tests, needs a database
 ```
 
-**2238 tests, on Python 3.12** — the version CI and the Dockerfile use.
+**2244 tests, on Python 3.12** — the version CI and the Dockerfile use.
 Running them on 3.9 passes too but proves less: the pins were once declared
 "3.9 compatible" while production ran 3.12, and `pandas 2.0.3` has no 3.12
 wheel at all.
@@ -540,10 +540,13 @@ from it means reimplementing a meaningful part of an Arbitrum node.
 
 So there are two transports:
 
-| Transport | Needs | Latency |
+| Transport | Needs | Measured |
 |---|---|---|
-| **Polling** (default) | nothing | ~1 block |
-| **WebSocket** `eth_subscribe` | a provider endpoint, e.g. Alchemy | push |
+| **Polling** (default) | nothing | 4 events in **28s** |
+| **WebSocket** `eth_subscribe` | `ROBINHOOD_WS_URL` (e.g. Alchemy) | 4 events in **4s** |
+
+Both verified against mainnet. Alchemy's `wss://robinhood-mainnet.g.alchemy.com/v2/<key>`
+does speak `eth_subscribe`; the chain's own `feed.*` URL does not.
 
 Polling is the default deliberately: requiring an API key before
 anything could be demonstrated would have made this phase unverifiable.
