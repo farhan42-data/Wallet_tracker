@@ -36,6 +36,16 @@ class TrackedWallet(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     address: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    #: Which chain this address lives on.
+    #:
+    #: Not cosmetic. The EVM listener derives a log filter from an
+    #: address, and a base58 address yields a well-formed topic made of
+    #: nonsense — accepted by the node, matching nothing, forever, with
+    #: the listener reporting CONNECTED throughout. This column is what
+    #: stops a wallet being subscribed on a chain it does not exist on.
+    chain: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default="SOLANA",
+    )
     label: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     status: Mapped[WalletStatus] = mapped_column(
         Enum(WalletStatus, name="wallet_status"),

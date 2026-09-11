@@ -63,10 +63,35 @@ EVM_CHAIN_IDS = {
 }
 
 
-#: The chain in force. Solana today, and deliberately a module constant
-#: rather than a setting: making it configurable before a second chain
-#: exists would invite a deployment to select a chain with no
-#: implementation behind it.
+def active_chain() -> Chain:
+    """The chain this deployment trades.
+
+    Read from settings at CALL time, never captured at import. A module
+    constant was right while Solana was the only implementation — there
+    was nothing to choose and a setting would have invited a deployment
+    to select a chain with nothing behind it. Both chains are now
+    implemented, so the choice is real and belongs in configuration.
+
+    Resolved per call rather than bound once because tests and the
+    reconciler both need to change it without reimporting the world.
+
+    An unrecognised value falls back to SOLANA rather than raising: a
+    typo in an environment variable must not take down a running trading
+    system, and the wrong-but-known chain is a state the operator can
+    see on the dashboard.
+    """
+    from app.core.config import settings
+
+    raw = str(getattr(settings, "ACTIVE_CHAIN", "") or "").upper()
+    try:
+        return Chain(raw)
+    except ValueError:
+        return Chain.SOLANA
+
+
+#: Compatibility alias for callers that want a default argument. It is a
+#: FUNCTION CALL at import time, so a module which imports this binds
+#: whatever was configured then — prefer `active_chain()` in new code.
 DEFAULT_CHAIN = Chain.SOLANA
 
 
@@ -246,3 +271,53 @@ def transaction_id_label(chain: Chain = DEFAULT_CHAIN) -> str:
     changes.
     """
     return "signature" if chain is Chain.SOLANA else "transaction hash"
+
+
+# ── The registry: one place that maps a chain to its implementation ──
+#
+# Four call sites used to name `HeliusProvider` or `BlockchainListener`
+# directly — historical ingestion, the live pipeline, the runtime
+# manager, and address validation. Four places that each had to be found
+# and changed to add a chain, and any one of them missed would leave the
+# system half-migrated in a way nothing detects: a listener on one chain
+# feeding a parser built for another.
+
+
+def provider_for(chain: Optional[Chain] = None):
+    """The data provider for `chain`. Constructed fresh; callers cache."""
+    chain = chain or active_chain()
+
+    if chain is Chain.ROBINHOOD:
+        from app.core.config import settings
+        from app.services.blockchain.robinhood_provider import (
+            RobinhoodProvider,
+        )
+
+        return RobinhoodProvider(
+            rpc_url=settings.ROBINHOOD_RPC_URL or None,
+        )
+
+    from app.services.blockchain.helius_provider import HeliusProvider
+
+    return HeliusProvider()
+
+
+def listener_for(chain: Optional[Chain] = None, *, on_event=None):
+    """The listener for `chain`, wired to a receive boundary."""
+    chain = chain or active_chain()
+
+    if chain is Chain.ROBINHOOD:
+        from app.core.config import settings
+        from app.services.blockchain.robinhood_listener import (
+            RobinhoodListener,
+        )
+
+        return RobinhoodListener(
+            on_event=on_event,
+            rpc_url=settings.ROBINHOOD_RPC_URL or None,
+            ws_url=settings.ROBINHOOD_WS_URL or None,
+        )
+
+    from app.services.blockchain.listener import BlockchainListener
+
+    return BlockchainListener(on_event=on_event)

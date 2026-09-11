@@ -55,7 +55,11 @@ _provider: Optional[HeliusProvider] = None
 def _get_provider() -> HeliusProvider:
     global _provider
     if _provider is None:
-        _provider = HeliusProvider()
+        # Through the registry, so the live path follows ACTIVE_CHAIN
+        # rather than naming one chain's implementation.
+        from app.services.blockchain.chains import provider_for
+
+        _provider = provider_for()
     return _provider
 
 

@@ -138,7 +138,10 @@ async def ingest_wallet_history(
     """
     result = IngestionResult(wallet_address=wallet.address)
     owns_provider = provider is None
-    provider = provider or HeliusProvider()
+    if provider is None:
+        from app.services.blockchain.chains import provider_for
+
+        provider = provider_for()
 
     # Resume from the last successfully persisted page (G2 §4). Replaying
     # the boundary page is harmless: the unique-signature constraint makes

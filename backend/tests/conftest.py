@@ -97,3 +97,42 @@ async def _test_engine(_database_is_local):
     db_module.engine = original_engine
     db_module.async_session_factory = original_factory
     await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _pin_active_chain():
+    """The suite runs on SOLANA unless a test says otherwise.
+
+    WHY THIS IS NEEDED AT ALL
+
+    `Settings.model_config["env_file"] = ".env"`, so pydantic reads the
+    developer's `.env` into `Settings` even under pytest — the
+    `load_dotenv` guard in `config.py` only stops those values reaching
+    `os.environ`, not `Settings`. Every `.env`-backed setting therefore
+    leaks into the suite.
+
+    That was survivable while the leaked values were things like
+    `TRADING_ENABLED`, which a handful of tests already pin. It stopped
+    being survivable with `ACTIVE_CHAIN`: setting it to ROBINHOOD in a
+    local `.env` turned 64 tests red at once, because address
+    validation, the provider, the listener and inbox claiming all switch
+    together. Wallet fixtures use base58 addresses, so every one was
+    rejected with "An EVM address starts with 0x".
+
+    Nothing was wrong with the application. The suite had simply started
+    asserting Solana behaviour against an EVM configuration, and which
+    chain it tested depended on whose machine it ran on.
+
+    Pinned rather than left to the field default because the default is
+    itself readable from `.env`. A test that wants the other chain sets
+    `settings.ACTIVE_CHAIN` itself, and this fixture restores it
+    afterwards.
+    """
+    from app.core.config import settings
+
+    previous = getattr(settings, "ACTIVE_CHAIN", "SOLANA")
+    settings.ACTIVE_CHAIN = "SOLANA"
+    try:
+        yield
+    finally:
+        settings.ACTIVE_CHAIN = previous

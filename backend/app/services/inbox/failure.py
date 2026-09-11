@@ -80,12 +80,71 @@ class ProviderLag(Exception):
     """
 
 
+def _unwrap(exc: BaseException) -> BaseException:
+    """The exception that actually describes the failure.
+
+    A WRAPPED EXCEPTION DEFEATS THIS ENTIRE TAXONOMY, and it did.
+
+    The provider retries with tenacity, which on exhaustion raises
+    `RetryError` carrying the real exception inside a Future. Every
+    careful rule below — 429 is retryable, 5xx is retryable, a timeout
+    is transport — inspects the OUTER type and so saw `RetryError`,
+    which matches nothing and falls through to UNKNOWN. UNKNOWN gets the
+    smaller attempt budget and then POISONS the observation.
+
+    The consequence was not theoretical. When this deployment's provider
+    credits ran out, every fetch returned 429 — the most transient
+    failure there is, and the one the classifier is most explicit about
+    — and 33,288 observations were poisoned as UNCLASSIFIED_RetryError
+    instead of waiting for the quota to reset. Durable evidence was
+    destroyed by a rate limit.
+
+    Unwrapping is bounded to a few hops so a self-referential chain
+    cannot spin, and returns the OUTERMOST exception if it finds nothing
+    better — an unwrap that loses the error is worse than no unwrap.
+    """
+    seen = set()
+    current = exc
+
+    for _ in range(5):
+        if id(current) in seen:
+            break
+        seen.add(id(current))
+
+        # tenacity.RetryError keeps the real failure in `last_attempt`.
+        attempt = getattr(current, "last_attempt", None)
+        if attempt is not None:
+            try:
+                inner = attempt.exception()
+            except Exception:                            # noqa: BLE001
+                inner = None
+            if inner is not None:
+                current = inner
+                continue
+
+        # `raise X from Y`, and implicit chaining.
+        cause = getattr(current, "__cause__", None)
+        if isinstance(cause, BaseException):
+            current = cause
+            continue
+
+        break
+
+    return current
+
+
 def classify(exc: BaseException) -> Tuple[FailureClass, str]:
     """Map an exception to (class, error_class label).
 
     The label is stored in `processing_attempts.error_class`, so an
     operator can group failures without parsing message text.
+
+    Classifies the UNWRAPPED exception — see `_unwrap`. A retry wrapper
+    around a 429 is still a 429, and treating it as an unknown failure
+    is how a rate limit becomes permanent data loss.
     """
+    exc = _unwrap(exc)
+
     if isinstance(exc, PermanentFailure):
         return FailureClass.PERMANENT, "PERMANENT_DECLARED"
 

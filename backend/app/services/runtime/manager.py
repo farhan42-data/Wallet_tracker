@@ -36,6 +36,7 @@ from app.services.intelligence.refresh import WalletIntelligenceRefresher
 from app.services.runtime.reconciler import MonitoringReconciler
 from app.services.ingestion.worker import IngestionWorker
 from app.services.runtime import experiment
+from app.services.blockchain.chains import active_chain
 
 logger = get_logger(__name__)
 
@@ -132,7 +133,12 @@ class RuntimeServiceManager:
         from app.services.inbox.receive import receive_observation
 
         self._event_handler = receive_observation
-        self._listener = BlockchainListener(on_event=self._event_handler)
+        # Whichever chain this deployment trades. The registry is the
+        # only place that decides, so a listener and a parser can never
+        # be built for different chains.
+        from app.services.blockchain.chains import listener_for
+
+        self._listener = listener_for(on_event=self._event_handler)
 
         # start() runs an infinite reconnect loop, so it must not be awaited.
         self._listener_task = asyncio.create_task(
@@ -239,6 +245,24 @@ class RuntimeServiceManager:
                 ).where(
                     TrackedWallet.status == WalletStatus.MONITORING,
                     TrackedWallet.is_active == True,
+                    # ONLY WALLETS ON THE CHAIN WE ARE WATCHING.
+                    #
+                    # Without this a Solana address reaches the EVM
+                    # listener, which derives a topic filter from it:
+                    #
+                    #     "0x" + "0" * 24 + address.lower()[2:]
+                    #
+                    # A base58 address produces a well-formed 32-byte
+                    # topic made of nonsense. The node accepts the
+                    # subscription, matches nothing against it, and the
+                    # listener reports CONNECTED with zero events
+                    # forever — no error anywhere, because nothing is
+                    # wrong from the node's point of view.
+                    #
+                    # This database holds 21 Solana wallets, three of
+                    # them MONITORING. Every one would have become a
+                    # subscription that can never fire.
+                    TrackedWallet.chain == active_chain().value,
                 )
             )).all()
 

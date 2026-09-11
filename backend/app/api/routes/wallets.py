@@ -71,7 +71,15 @@ DEFAULT_USER_ID = SINGLE_TENANT_USER_ID
 
 
 class AddWalletRequest(BaseModel):
-    address: str = Field(..., min_length=32, max_length=44, description="Solana wallet address")
+    # 32-44 spans both address formats: a base58 Solana key is 32-44
+    # characters and an EVM address is exactly 42. The real check is
+    # `validate_address(address, active_chain())` in the handler, which
+    # knows which format this deployment actually accepts — this bound
+    # only rejects input that could not be either.
+    address: str = Field(
+        ..., min_length=32, max_length=44,
+        description="Wallet address on the active chain (Solana base58, or EVM 0x…)",
+    )
     label: Optional[str] = Field(None, max_length=128)
 
     #: Watch for NEW trades starting now, instead of after the history
@@ -545,7 +553,17 @@ async def add_tracked_wallet(
     address = (req.address or "").strip()
 
     # Structural validation with a usable error, not "invalid format".
-    ok, error = validate_new_address(address)
+    # Validated against the ACTIVE chain, not against Solana.
+    #
+    # This is the gate that stops an address being stored which cannot
+    # exist where the listener is watching. Without it a base58 address
+    # accepted on an EVM deployment becomes a topic filter made of
+    # nonsense: the node accepts it, matches nothing, and the listener
+    # reports CONNECTED forever.
+    from app.services.blockchain.chains import active_chain, validate_address
+
+    chain = active_chain()
+    ok, error = validate_address(address, chain)
     if not ok:
         raise HTTPException(400, error)
 
@@ -601,6 +619,8 @@ async def add_tracked_wallet(
             WalletStatus.MONITORING if req.monitor_immediately
             else WalletStatus.INGESTING
         ),
+        # Recorded from what was actually validated, never assumed.
+        chain=chain.value,
         is_active=True,
         history_ingested=False,
         total_transactions=0,

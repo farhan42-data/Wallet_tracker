@@ -68,3 +68,95 @@ class TestFailureTaxonomy:
     def test_jitter_is_injected_not_ambient(self):
         assert backoff_seconds(1) == backoff_seconds(1)
         assert backoff_seconds(1, jitter=0.5) == 2.5
+
+
+class TestWrappedExceptionsAreUnwrapped:
+    """A wrapped exception defeated this entire taxonomy, and it did.
+
+    The provider retries with tenacity, which on exhaustion raises
+    `RetryError` carrying the real failure in a Future. Every rule in
+    `classify` inspects the OUTER type, so it saw `RetryError`, matched
+    nothing, and fell through to UNKNOWN — which gets the smaller
+    attempt budget and then poisons the observation.
+
+    When this deployment's provider credits ran out, every fetch
+    returned 429 — the most transient failure there is, and the one the
+    classifier is most explicit about — and 33,288 observations were
+    poisoned as UNCLASSIFIED_RetryError rather than waiting for the
+    quota to reset. Durable evidence destroyed by a rate limit.
+    """
+
+    def _rate_limited(self):
+        import httpx
+
+        request = httpx.Request("POST", "https://provider.example")
+        response = httpx.Response(429, request=request)
+        return httpx.HTTPStatusError(
+            "rate limited", request=request, response=response,
+        )
+
+    def test_a_bare_rate_limit_is_retryable(self):
+        """The baseline the wrapper was hiding."""
+        from app.services.inbox.failure import FailureClass, classify
+
+        cls, label = classify(self._rate_limited())
+        assert cls is FailureClass.RETRYABLE
+        assert label == "HTTP_RATE_LIMITED"
+
+    def test_a_retry_wrapper_around_a_rate_limit_is_still_retryable(self):
+        from app.services.inbox.failure import FailureClass, classify
+
+        inner = self._rate_limited()
+
+        class _Attempt:
+            def exception(self):
+                return inner
+
+        class _RetryError(Exception):
+            last_attempt = _Attempt()
+
+        cls, label = classify(_RetryError("exhausted"))
+        assert cls is FailureClass.RETRYABLE, (
+            "A retry wrapper around a 429 is still a 429. Classifying it "
+            "UNKNOWN is how a rate limit becomes permanent data loss."
+        )
+        assert label == "HTTP_RATE_LIMITED"
+
+    def test_an_explicit_cause_is_followed(self):
+        from app.services.inbox.failure import FailureClass, classify
+
+        wrapper = RuntimeError("provider call failed")
+        wrapper.__cause__ = self._rate_limited()
+
+        cls, _ = classify(wrapper)
+        assert cls is FailureClass.RETRYABLE
+
+    def test_a_permanent_failure_survives_wrapping(self):
+        """Unwrapping must not make permanent failures retryable."""
+        from app.services.inbox.failure import (
+            FailureClass, PermanentFailure, classify,
+        )
+
+        wrapper = RuntimeError("outer")
+        wrapper.__cause__ = PermanentFailure("the wallet no longer exists")
+
+        cls, _ = classify(wrapper)
+        assert cls is FailureClass.PERMANENT
+
+    def test_a_self_referential_chain_terminates(self):
+        """A cycle must not spin the classifier."""
+        from app.services.inbox.failure import classify
+
+        a = RuntimeError("a")
+        b = RuntimeError("b")
+        a.__cause__ = b
+        b.__cause__ = a
+
+        classify(a)  # must return
+
+    def test_an_unwrappable_exception_keeps_its_own_identity(self):
+        """An unwrap that loses the error is worse than no unwrap."""
+        from app.services.inbox.failure import classify
+
+        _, label = classify(RuntimeError("nothing inside"))
+        assert "RuntimeError" in label

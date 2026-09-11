@@ -111,18 +111,41 @@ _CLAIM_SQL = text("""
         lease_expires_at  = now() + make_interval(secs => :lease_seconds),
         updated_at        = now()
     WHERE id = (
-        SELECT id FROM event_observations
-         WHERE (
-                 state IN ('RECEIVED', 'RETRYABLE')
-                 AND (next_attempt_at IS NULL OR next_attempt_at <= now())
-               )
-            OR (
-                 state = 'PROCESSING'
-                 AND lease_expires_at IS NOT NULL
-                 AND lease_expires_at < now()
-               )
-         ORDER BY detected_at
-         FOR UPDATE SKIP LOCKED
+        SELECT o.id FROM event_observations o
+         -- ONLY OBSERVATIONS FOR THE CHAIN THIS DEPLOYMENT TRADES.
+         --
+         -- The worker fetches a transaction through the ACTIVE chain's
+         -- provider. Hand it an observation from another chain and the
+         -- identifier is the wrong shape entirely: a base58 Solana
+         -- signature sent to an EVM node returns
+         --
+         --   "cannot unmarshal hex string without 0x prefix"
+         --
+         -- which is classified as a permanent failure. The observation
+         -- is retried to exhaustion and POISONED — destroying durable
+         -- evidence because of a configuration change, not because
+         -- anything about the observation was wrong.
+         --
+         -- Measured when this deployment switched to Robinhood Chain:
+         -- ~16,000 pending Solana observations, and the worker began
+         -- poisoning them within seconds. Filtering at the CLAIM is
+         -- what stops that — an observation for another chain is never
+         -- picked up, so it keeps its state and its history.
+         JOIN tracked_wallets w ON w.id = o.wallet_id
+         WHERE w.chain = :chain
+           AND (
+                 (
+                   o.state IN ('RECEIVED', 'RETRYABLE')
+                   AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= now())
+                 )
+              OR (
+                   o.state = 'PROCESSING'
+                   AND o.lease_expires_at IS NOT NULL
+                   AND o.lease_expires_at < now()
+                 )
+           )
+         ORDER BY o.detected_at
+         FOR UPDATE OF o SKIP LOCKED
          LIMIT 1
     )
     RETURNING id, claim_generation, attempts, wallet_id, wallet_address,
@@ -143,8 +166,11 @@ async def claim_next(
     lease then covers the provider/network work, which deliberately
     happens with NO transaction open.
     """
+    from app.services.blockchain.chains import active_chain
+
     row = (await db.execute(_CLAIM_SQL, {
         "worker_id": worker_id, "lease_seconds": lease_seconds,
+        "chain": active_chain().value,
     })).mappings().first()
     if row is None:
         return None

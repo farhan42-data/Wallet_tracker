@@ -334,6 +334,19 @@ class Settings(BaseSettings):
     #: about different chains and must not share one setting.
     SOLANA_DEVNET_RPC_URL: str = "https://api.devnet.solana.com"
 
+    # --- Which chain this deployment trades ---
+    #
+    # SOLANA or ROBINHOOD. Selects the listener, the data provider and
+    # the address validator together, through `blockchain/chains.py`.
+    #
+    # It does NOT retroactively relabel wallets: `tracked_wallets.chain`
+    # records where each address actually lives, and the reconciler
+    # subscribes only those matching this value. Wallets on the other
+    # chain stay in the database, keep their history, and are simply not
+    # watched — which is the honest behaviour, since their addresses do
+    # not exist on the active chain.
+    ACTIVE_CHAIN: str = "SOLANA"
+
     # --- Robinhood Chain (EVM) ---
     #
     # Empty by default, which selects the PUBLIC endpoints in

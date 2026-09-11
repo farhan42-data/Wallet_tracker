@@ -617,13 +617,25 @@ class TestManagerWiring:
     """
 
     async def test_the_listener_handler_is_the_receive_boundary(self):
-        import app.services.runtime.manager as mod
+        # PATCHED WHERE THE CLASS IS NOW LOOKED UP, NOT WHERE IT WAS.
+        #
+        # The manager used to name `BlockchainListener` directly, so
+        # patching the manager's own module intercepted construction. It
+        # now asks `blockchain/chains.listener_for()`, which imports the
+        # class from its defining module at CALL time so the deployment
+        # can select a chain — and a patch on the manager's namespace
+        # therefore intercepts nothing.
+        #
+        # The assertion below is unchanged and still the point: the
+        # listener must be wired to the durable receive boundary, not to
+        # the full pipeline. Only the seam moved.
+        import app.services.blockchain.listener as mod
         from app.services.runtime.manager import RuntimeServiceManager
 
         captured = {}
 
         class FakeListener:
-            def __init__(self, on_event=None):
+            def __init__(self, *args, on_event=None, **kwargs):
                 captured["handler"] = on_event
                 self.status = "STOPPED"
                 self._subscriptions = {}
