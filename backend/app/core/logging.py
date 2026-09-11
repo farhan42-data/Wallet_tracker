@@ -169,14 +169,14 @@ def secret_values() -> tuple:
         value = getattr(settings, name, None)
         if not isinstance(value, str) or len(value) < _MIN_SECRET_LENGTH:
             continue
-        if (
-            name.endswith("_URL")
-            and name not in _CONNECTION_STRING_SETTINGS
-            and not _url_carries_credentials(value)
-        ):
-            # A bare endpoint is not a secret, and redacting it would
-            # replace a useful hostname with noise in every message.
-            continue
+        if name.endswith("_URL") and name not in _CONNECTION_STRING_SETTINGS:
+            # A key carried in the PATH is a secret even when the URL
+            # has no userinfo and no query string. See _path_credentials.
+            out.extend(_path_credentials(value))
+            if not _url_carries_credentials(value):
+                # A bare endpoint is not a secret, and redacting it would
+                # replace a useful hostname with noise in every message.
+                continue
         out.append(value)
 
     # Credentials that are deliberately NOT settings fields.
@@ -241,6 +241,58 @@ def _credential_field_names(settings) -> tuple:
         n for n in names
         if n.endswith(_CREDENTIAL_SUFFIXES) or n == "SECRET_KEY"
     )
+
+
+def _path_credentials(value: str) -> list:
+    """API keys embedded in a URL's PATH, as literal values to redact.
+
+    WHY THIS EXISTS: A KEY THE SCRUBBER COULD NOT SEE.
+
+    `_url_carries_credentials` recognises a secret in the userinfo
+    (`user:pass@`) or the query string (`?api-key=`). Several providers
+    put the key in the PATH instead — Alchemy is
+    `https://robinhood-mainnet.g.alchemy.com/v2/<key>`, Infura is
+    `/v3/<key>` — so such a URL was classified as a public endpoint and
+    excluded from `secret_values()` entirely.
+
+    That was not theoretical. httpx embeds the request URL in every
+    `HTTPStatusError`, so a single failed `eth_getLogs` printed the full
+    Alchemy key in a traceback, and `safe_error()` passed it through
+    untouched — verified: the key was absent from `secret_values()` and
+    survived scrubbing. It is the same class of defect as the Helius key
+    once written to logs on every transaction fetch.
+
+    Returns the SEGMENT, not the URL. Redacting the whole URL would also
+    catch the key only where the full URL appears; redacting the segment
+    catches it anywhere — in a URL, in a bare provider error that quotes
+    only the key — and leaves the hostname readable, which is the part
+    that makes an error diagnosable.
+
+    A segment counts when it is long, drawn from the key alphabet, and
+    mixes letters with digits. That excludes ordinary path words
+    (`v2`, `api`, `robinhood-mainnet`, `postgres`) while matching every
+    provider key format in use here. Erring toward redaction is the safe
+    direction: a false positive costs a readable path segment, a false
+    negative costs a credential.
+    """
+    import re
+    from urllib.parse import urlsplit
+
+    try:
+        path = urlsplit(value).path
+    except ValueError:
+        return []
+
+    found = []
+    for segment in path.split("/"):
+        if (
+            len(segment) >= 16
+            and re.fullmatch(r"[A-Za-z0-9_\-]+", segment)
+            and re.search(r"[A-Za-z]", segment)
+            and re.search(r"[0-9]", segment)
+        ):
+            found.append(segment)
+    return found
 
 
 def _url_carries_credentials(value: str) -> bool:

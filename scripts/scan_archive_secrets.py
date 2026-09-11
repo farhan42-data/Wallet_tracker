@@ -96,6 +96,23 @@ RULES = [
         None,
     ),
     (
+        "rpc-url-path-key",
+        # A provider key carried in the URL PATH — Alchemy `/v2/<key>`,
+        # Infura `/v3/<key>`. No other rule sees it: there is no
+        # credential-named variable, no userinfo and no query string,
+        # just a URL. This deployment's own ROBINHOOD_RPC_URL has exactly
+        # this shape, so an accidental commit of it must not pass.
+        #
+        # Provider hosts are named rather than matching any long path
+        # segment: explorer links carry 40-character addresses and
+        # commit hashes in their paths, and flagging those would make
+        # the scanner fire on documentation.
+        re.compile(
+            r"(?:alchemy\.com/v2|infura\.io/v3)/([A-Za-z0-9_\-]{16,})"
+        ),
+        1,
+    ),
+    (
         "credential-assignment",
         # A NAME that ends in a credential word, assigned a long value.
         #

@@ -343,6 +343,36 @@ class TestContentLevelSecretScan:
         assert result.returncode != 0
         assert "postgres-url-with-password" in result.stderr
 
+    @pytest.mark.parametrize("prefix", [
+        "https://robinhood-mainnet.g.alchemy.com/v2/",
+        "wss://robinhood-mainnet.g.alchemy.com/v2/",
+        "https://mainnet.infura.io/v3/",
+    ])
+    def test_a_key_in_an_rpc_url_path_is_caught(self, workdir, prefix):
+        """No credential-named variable, no query string — just a URL.
+
+        Every other rule needs one of those, so a committed
+        ROBINHOOD_RPC_URL passed the gate. Assembled at runtime so the
+        scanner does not flag this file.
+        """
+        key = "Zq7fTe" + "stKey0000" + "notReal1234"
+        archive = self._archive_with(
+            str(workdir / "r.zip"), "notes.md", f"rpc: {prefix}{key}\n"
+        )
+        result = self._scan(archive)
+        assert result.returncode != 0, f"a key in {prefix}… was not detected"
+        assert "rpc-url-path-key" in result.stderr
+        assert key not in (result.stdout + result.stderr)
+
+    def test_a_placeholder_rpc_url_is_not_a_finding(self, workdir):
+        """The README and .env.example document the URL shape; they must
+        not make every archive fail."""
+        archive = self._archive_with(
+            str(workdir / "ok.zip"), "README.md",
+            "wss://robinhood-mainnet.g.alchemy.com/v2/<key>\n",
+        )
+        assert self._scan(archive).returncode == 0
+
     def test_the_scanner_never_prints_the_secret(self, workdir):
         # Split so no quoted high-entropy literal follows a credential
         # name in this file's own source — otherwise the scanner flags
