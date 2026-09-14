@@ -66,3 +66,9 @@ pytest-cov==6.0.0
 python-dotenv==1.0.1
 tenacity==9.0.0
 orjson==3.10.13
+
+# EVM (Robinhood Chain): ABI encoding, keccak, and — from phase 6 —
+# secp256k1 signing. Ethereum Foundation maintained; chosen over a
+# hand-rolled encoder because nested tuples with dynamic bytes are where
+# offset bugs hide, and this code handles money.
+eth-account==0.13.7

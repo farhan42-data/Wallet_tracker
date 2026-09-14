@@ -328,6 +328,20 @@ class Settings(BaseSettings):
     # together; nothing else may re-derive the answer.
     EXECUTION_ALLOW_MAINNET: bool = False
 
+    # ── EVM (Robinhood Chain) execution — the SAME two-switch rule ──
+    #
+    # A deliberate SECOND pair, not a reuse of the Solana switches above.
+    # Keys and balances are per-chain; a single "allow mainnet" flag
+    # shared across chains is exactly the crossing `require_network`
+    # exists to forbid. EXECUTION_EVM_NETWORK selects testnet (chain
+    # 46630) or mainnet (4663); it defaults to testnet so the first EVM
+    # transaction this system ever sends cannot be a mainnet one by
+    # omission. EXECUTION_EVM_ALLOW_MAINNET is the separate, deliberate
+    # act — both must agree before an EVM mainnet transaction is signed.
+    # `execution/evm_network.py` is the one place that reads them.
+    EXECUTION_EVM_NETWORK: str = "testnet"
+    EXECUTION_EVM_ALLOW_MAINNET: bool = False
+
     #: Devnet RPC. Kept separate from SOLANA_RPC_HTTP_URL rather than
     #: overwriting it, because monitoring reads mainnet history while
     #: execution may be pointed at devnet — they are different questions
@@ -363,6 +377,14 @@ class Settings(BaseSettings):
     # detect a trade.
     ROBINHOOD_RPC_URL: str = ""
     ROBINHOOD_WS_URL: str = ""
+    # Where `eth_getLogs` RANGE queries go — wallet history, the
+    # listener's completeness sweep, and pool discovery. Empty selects the
+    # public node, and that default is deliberate: Alchemy's FREE tier
+    # refuses any `eth_getLogs` wider than 10 blocks (about one second of
+    # this chain), so pointing range queries at ROBINHOOD_RPC_URL on that
+    # plan made every one of them fail. Set this to the Alchemy URL only
+    # on a plan that lifts the limit.
+    ROBINHOOD_LOGS_RPC_URL: str = ""
 
     # --- Swap routing (Jupiter) ---
     #

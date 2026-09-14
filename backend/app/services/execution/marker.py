@@ -50,6 +50,7 @@ import app.core.database as _database
 from app.core.config import settings
 from app.core.logging import get_logger, safe_error
 from app.models.position import PaperPosition, UserPosition
+from app.services.blockchain.chains import Chain, active_chain, validate_address
 from app.services.execution import jupiter as jup
 
 logger = get_logger(__name__)
@@ -92,6 +93,9 @@ class MarkRun:
     marked: int = 0
     unpriceable: int = 0
     errors: int = 0
+    #: Open positions whose token lives on another chain. Left exactly as
+    #: they are — see `mark_open_positions`.
+    other_chain: int = 0
     results: List[MarkResult] = field(default_factory=list)
     ran_at: Optional[datetime] = None
 
@@ -100,6 +104,7 @@ class MarkRun:
             "marked": self.marked,
             "unpriceable": self.unpriceable,
             "errors": self.errors,
+            "other_chain": self.other_chain,
             "ran_at": self.ran_at.isoformat() if self.ran_at else None,
         }
 
@@ -119,6 +124,33 @@ def _raw_amount_for(quantity: float) -> int:
     as a router quote so no reader treats it as settled truth.
     """
     return max(1, int(round(quantity * (10 ** DEFAULT_DECIMALS))))
+
+
+async def _amount_to_quote(client, token: str, quantity: float) -> int:
+    """Base units to quote, asking the router when it can know.
+
+    The EVM router reads a token's real decimals from the chain, and
+    must: 18 is typical there and 6 is not rare, so the Solana
+    approximation above would be wrong by twelve orders of magnitude on
+    most positions. Jupiter has no such reader, and keeps the documented
+    six-decimal approximation.
+    """
+    reader = getattr(client, "raw_amount_for", None)
+    if reader is None:
+        return _raw_amount_for(quantity)
+    return await reader(token, quantity)
+
+
+def _router_for(chain: Chain):
+    """The exit-quote source for `chain`. The one place that decides."""
+    if chain is Chain.ROBINHOOD:
+        from app.services.execution.uniswap import UniswapQuoter
+
+        return UniswapQuoter(
+            rpc_url=settings.ROBINHOOD_RPC_URL or None,
+            logs_url=settings.ROBINHOOD_LOGS_RPC_URL or None,
+        )
+    return jup.JupiterClient()
 
 
 async def mark_position(
@@ -142,7 +174,8 @@ async def mark_position(
 
     try:
         quote = await client.quote_sell(
-            position.token_address, _raw_amount_for(quantity)
+            position.token_address,
+            await _amount_to_quote(client, position.token_address, quantity),
         )
     except jup.NoRouteError as exc:
         result.quality = MARK_NO_ROUTE
@@ -159,8 +192,13 @@ async def mark_position(
         )
         return result
 
-    # `expected_out_raw` is in lamports here: the output mint is SOL.
-    exit_value_sol = quote.expected_out_raw / jup.LAMPORTS_PER_SOL
+    # `expected_out_raw` is in the native asset's base units — lamports
+    # from Jupiter, wei from Uniswap. The router says which; dividing by
+    # the wrong one is a factor of a billion. The `_sol` column names are
+    # historical and hold NATIVE units on either chain.
+    units = getattr(client, "native_base_units", jup.LAMPORTS_PER_SOL)
+    symbol = getattr(client, "native_symbol", "SOL")
+    exit_value_sol = quote.expected_out_raw / units
     result.mark_price_sol = exit_value_sol / quantity
     result.quality = MARK_ROUTER_QUOTE
 
@@ -170,11 +208,12 @@ async def mark_position(
     # like against a net exit value.
     cost_sol = getattr(position, "notional_sol", None) or 0.0
     result.unrealized_pnl_sol = round(exit_value_sol - cost_sol, 9)
+    route = getattr(quote, "route", None)
     result.detail = (
         f"Marked by quoting an actual exit of {quantity} tokens through "
-        f"the router: {exit_value_sol:.6f} SOL out against "
-        f"{cost_sol:.6f} SOL committed. Includes price impact for this "
-        f"size."
+        f"the router{f' ({route})' if route else ''}: "
+        f"{exit_value_sol:.6f} {symbol} out against {cost_sol:.6f} "
+        f"{symbol} committed. Includes price impact for this size."
     )
     return result
 
@@ -202,10 +241,28 @@ async def mark_open_positions(db: AsyncSession, user_id) -> MarkRun:
         )
     )).scalars().all())
 
+    # ONLY POSITIONS ON THE CHAIN BEING MARKED.
+    #
+    # Every open position used to be quoted through one router. With the
+    # deployment switched to Robinhood Chain that would have sent the 13
+    # open SOLANA positions to Uniswap, which cannot price a base58 mint:
+    # each quote fails, and the write below would have replaced their
+    # marks with UNKNOWN — rewriting existing records to say something
+    # untrue about them. Address formats cannot collide between the two
+    # chains, so the token address alone says where a position lives.
+    chain = active_chain()
+
+    def _here(position) -> bool:
+        return validate_address(position.token_address, chain)[0]
+
+    run.other_chain = sum(1 for p in paper + live if not _here(p))
+    paper = [p for p in paper if _here(p)]
+    live = [p for p in live if _here(p)]
+
     if not paper and not live:
         return run
 
-    client = jup.JupiterClient()
+    client = _router_for(chain)
     try:
         for position, is_paper in (
             [(p, True) for p in paper] + [(p, False) for p in live]

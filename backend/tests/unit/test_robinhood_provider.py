@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from app.services.blockchain.chains import is_native_asset
+from app.services.blockchain.providers import ParsedTransaction
 from app.services.blockchain.robinhood_provider import (
     RobinhoodProvider, WETH_MAINNET, ZERO_ADDRESS,
 )
@@ -239,6 +240,134 @@ class TestDecimalsAreNeverAssumed:
         assert parsed.is_swap is False
 
 
+class TestSellIntoANativeEthPool:
+    """Uniswap v4 pays a native-ETH pool's seller by INTERNAL CALL.
+
+    No WETH is involved, so the unwrap inference above has nothing to
+    see, and the only log is the token leaving the wallet. Before this, a
+    real sell parsed as AMBIGUOUS — so the source's exit was never
+    detected and never mirrored. These pools are 54% of new v4 pools.
+
+    Recorded from mainnet tx 0x7ccc03d5…2cfd0, block 60257510: a hookless
+    v4 native-ETH pool. The balance method's answer, 13866379960119429
+    wei, equals the pool's own Swap event exactly, and a Quoter call at
+    the block before reproduced it to the wei.
+    """
+
+    SELLER = "0x95d8e2fd88b786e62fe279adef47a09bed22e238"
+    TOKEN = "0xb8c5b82a55bd21268acef35f8d870e0a3302ea04"
+    ROUTER = "0x8876789976decbfcbbbe364623c63652db8c0904"
+    POOL_MANAGER = "0x8366a39cc670b4001a1121b8f6a443a643e40951"
+    RECEIVED_WEI = 13866379960119429
+
+    def _tx(self):
+        return {"hash": "0x7ccc03d590147ce883cba7646e57b8125a725181831e27fead2d1a43b2b2cfd0",
+                "blockNumber": "0x39774e6", "value": "0x0",
+                "from": self.SELLER, "to": self.ROUTER}
+
+    def _receipt(self):
+        return {
+            "status": "0x1", "gasUsed": "0x1add4",
+            "effectiveGasPrice": "0x6696350", "to": self.ROUTER,
+            "logs": [
+                {"address": self.POOL_MANAGER, "topics": [V4_SWAP], "data": "0x"},
+                _transfer(self.TOKEN, self.SELLER, self.POOL_MANAGER,
+                          3279263908719820691572635),
+            ],
+        }
+
+    def _chain(self, provider, monkeypatch, *, sent=(5, 6), fail=False):
+        """The four archive reads, as mainnet answered them."""
+        async def fake_batch(calls):
+            assert [c[0] for c in calls] == [
+                "eth_getBalance", "eth_getBalance",
+                "eth_getTransactionCount", "eth_getTransactionCount"]
+            if fail:
+                return [None, None, None, None]
+            return ["0x2b7697a7caa976a", "0x2e8a21cbdcf39af",
+                    hex(sent[0]), hex(sent[1])]
+
+        async def eighteen(token):
+            return 18
+
+        monkeypatch.setattr(provider.rpc, "batch", fake_batch)
+        monkeypatch.setattr(provider, "_decimals", eighteen)
+
+    async def test_it_is_a_sell_with_the_real_proceeds(
+        self, provider, monkeypatch,
+    ):
+        self._chain(provider, monkeypatch)
+        parsed = await provider._parse(
+            self._tx(), self._receipt(), None, self.SELLER,
+        )
+        assert parsed.is_swap is True
+        assert parsed.token_in_address == self.TOKEN
+        assert parsed.token_out_address == WETH_MAINNET
+        assert parsed.value_native == pytest.approx(self.RECEIVED_WEI / 1e18)
+
+        result = _Result()
+        classify_parsed(parsed, result)
+        assert result.classification == "SELL"
+        assert result.token_address == self.TOKEN
+
+    async def test_two_transactions_in_the_block_are_not_attributed(
+        self, provider, monkeypatch,
+    ):
+        """The balance change would mix two trades. Unattributable is
+        honest; a wrong amount recorded as a fact is not."""
+        self._chain(provider, monkeypatch, sent=(5, 7))
+        parsed = await provider._parse(
+            self._tx(), self._receipt(), None, self.SELLER,
+        )
+        assert parsed.is_swap is False
+
+    async def test_a_failed_lookup_raises_so_it_is_retried(
+        self, provider, monkeypatch,
+    ):
+        """Returning "not a swap" would turn a transient read failure into
+        a permanently missed exit. An RpcError is RETRYABLE."""
+        from app.services.blockchain.evm_rpc import RpcError
+        from app.services.inbox.failure import FailureClass, classify
+
+        self._chain(provider, monkeypatch, fail=True)
+        with pytest.raises(RpcError) as caught:
+            await provider._parse(
+                self._tx(), self._receipt(), None, self.SELLER,
+            )
+        assert classify(caught.value)[0] is FailureClass.RETRYABLE
+
+    async def test_not_inferred_for_a_wallet_that_did_not_send(
+        self, provider, monkeypatch,
+    ):
+        self._chain(provider, monkeypatch)
+        tx = dict(self._tx(), **{"from": "0x" + "12" * 20})
+        parsed = await provider._parse(tx, self._receipt(), None, self.SELLER)
+        assert parsed.is_swap is False
+
+    async def test_not_inferred_when_a_token_came_back(
+        self, provider, monkeypatch,
+    ):
+        """Token for token: no ETH leg to find, and none is invented."""
+        called = []
+
+        async def fake_batch(calls):
+            called.append(calls)
+            return []
+
+        monkeypatch.setattr(provider.rpc, "batch", fake_batch)
+        receipt = self._receipt()
+        receipt["logs"].append(_transfer(
+            "0x" + "34" * 20, self.POOL_MANAGER, self.SELLER, 10 ** 18))
+
+        async def eighteen(token):
+            return 18
+
+        monkeypatch.setattr(provider, "_decimals", eighteen)
+        parsed = await provider._parse(self._tx(), receipt, None, self.SELLER)
+        assert called == []
+        assert parsed.token_out_address != WETH_MAINNET
+
+
 class TestWalletHistoryFromTopics:
     """Phase 1 declared this impossible on plain RPC. It was half right.
 
@@ -270,7 +399,7 @@ class TestWalletHistoryFromTopics:
                 return []
             return None
 
-        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider.logs, "call", fake_call)
         await provider.get_wallet_transactions(WALLET, lookback_blocks=1000)
 
         wallet_topic = "0x" + "0" * 24 + WALLET[2:]
@@ -303,20 +432,23 @@ class TestWalletHistoryFromTopics:
             parsed_for.append(sig)
             return None
 
-        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider.logs, "call", fake_call)
         monkeypatch.setattr(provider, "get_transaction", fake_get)
         await provider.get_wallet_transactions(WALLET, lookback_blocks=100)
 
         assert parsed_for == ["0xsame"]
 
-    async def test_a_failed_chunk_does_not_abort_the_scan(
+    async def test_a_failed_chunk_fails_the_history(
         self, provider, monkeypatch,
     ):
-        """A hole in history must not become a truncated history.
+        """A hole in history must FAIL, not become a shorter history.
 
-        A chunk that fails is logged and skipped. Aborting would return
-        a partial record that looks complete, and the intelligence layer
-        scores on completeness.
+        This test used to assert the opposite — that a failed chunk was
+        logged and skipped — and that behaviour is how a misconfiguration
+        went unseen. Pointed at Alchemy's free tier, which refuses any
+        range over 10 blocks, EVERY chunk failed and the history came
+        back as an empty list: indistinguishable from a wallet that never
+        traded, and scored as one.
         """
         from app.services.blockchain.evm_rpc import RpcError
 
@@ -328,20 +460,58 @@ class TestWalletHistoryFromTopics:
             if method == "eth_getLogs":
                 calls["n"] += 1
                 if calls["n"] == 1:
-                    raise RpcError("Too Many Requests")
+                    raise RpcError("HTTP 429 from the node")
                 return [{"transactionHash": "0xlater"}]
             return None
 
         async def fake_get(sig, wallet_address=None):
             return None
 
-        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider.logs, "call", fake_call)
         monkeypatch.setattr(provider, "get_transaction", fake_get)
-        result = await provider.get_wallet_transactions(
-            WALLET, lookback_blocks=150_000,
+        with pytest.raises(RpcError):
+            await provider.get_wallet_transactions(
+                WALLET, lookback_blocks=150_000,
+            )
+
+    async def test_newest_first_across_both_queries(
+        self, provider, monkeypatch,
+    ):
+        """Sender-side and recipient-side results are merged by block, not
+        concatenated — otherwise every sell sorts before every buy."""
+        order = []
+
+        async def fake_call(method, params):
+            if method == "eth_blockNumber":
+                return hex(1000)
+            topics = params[0]["topics"]
+            if topics[1] is not None:  # wallet as sender: sells
+                return [{"transactionHash": "0xsell_old", "blockNumber": hex(10)},
+                        {"transactionHash": "0xsell_new", "blockNumber": hex(30)}]
+            return [{"transactionHash": "0xbuy_mid", "blockNumber": hex(20)}]
+
+        async def fake_get(sig, wallet_address=None):
+            order.append(sig)
+            return None
+
+        monkeypatch.setattr(provider.logs, "call", fake_call)
+        monkeypatch.setattr(provider, "get_transaction", fake_get)
+        await provider.get_wallet_transactions(WALLET, lookback_blocks=100)
+        assert order == ["0xsell_new", "0xbuy_mid", "0xsell_old"]
+
+    async def test_range_queries_use_the_logs_endpoint(self):
+        """The keyed RPC and the range endpoint are separate clients."""
+        from app.services.blockchain.robinhood_provider import (
+            RobinhoodProvider,
         )
-        assert calls["n"] > 1, "aborted on the first failed chunk"
-        assert result == []
+
+        p = RobinhoodProvider(
+            rpc_url="https://keyed.example/v2/abc",
+            logs_url="https://wide.example",
+        )
+        assert p.rpc.url == "https://keyed.example/v2/abc"
+        assert p.logs.url == "https://wide.example"
+        await p.close()
 
     async def test_limit_truncates_before_parsing(
         self, provider, monkeypatch,
@@ -364,7 +534,7 @@ class TestWalletHistoryFromTopics:
             parsed.append(sig)
             return None
 
-        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider.logs, "call", fake_call)
         monkeypatch.setattr(provider, "get_transaction", fake_get)
         await provider.get_wallet_transactions(
             WALLET, limit=5, lookback_blocks=100,
@@ -393,11 +563,87 @@ class TestWalletHistoryFromTopics:
             received.append(wallet_address)
             return None
 
-        monkeypatch.setattr(provider.rpc, "call", fake_call)
+        monkeypatch.setattr(provider.logs, "call", fake_call)
         monkeypatch.setattr(provider, "get_transaction", fake_get)
         await provider.get_wallet_transactions(WALLET, lookback_blocks=100)
 
         assert received == [WALLET]
+
+
+class TestIngestionInterface:
+    """`ingest.py` walks `provider.iter_wallet_history(...)`.
+
+    Only the Helius provider had it, so adding a Robinhood wallet raised
+    AttributeError before one transaction was read.
+    """
+
+    async def _history(self, provider, monkeypatch, n):
+        async def fake_call(method, params):
+            if method == "eth_blockNumber":
+                return hex(10_000)
+            if params[0]["topics"][2] is None:
+                return []
+            return [{"transactionHash": f"0x{i:02d}", "blockNumber": hex(i)}
+                    for i in range(n)]
+
+        async def fake_get(sig, wallet_address=None):
+            return ParsedTransaction(
+                signature=sig, block_time=None, slot=0, fee_sol=0.0,
+                success=True, transaction_type="UNKNOWN",
+            )
+
+        monkeypatch.setattr(provider.logs, "call", fake_call)
+        monkeypatch.setattr(provider, "get_transaction", fake_get)
+
+    async def test_it_exists_with_the_helius_signature(self, provider):
+        import inspect
+
+        from app.services.blockchain.helius_provider import HeliusProvider
+
+        mine = inspect.signature(provider.iter_wallet_history).parameters
+        theirs = inspect.signature(
+            HeliusProvider.iter_wallet_history
+        ).parameters
+        for name in ("max_transactions", "page_size", "start_cursor",
+                     "on_page"):
+            assert name in theirs and name in mine, name
+
+    async def test_pages_and_progress(self, provider, monkeypatch):
+        await self._history(provider, monkeypatch, 5)
+        progress, pages = [], []
+
+        async def on_page(cursor, exhausted):
+            progress.append((cursor, exhausted))
+
+        async for page in provider.iter_wallet_history(
+            WALLET, page_size=2, on_page=on_page,
+        ):
+            pages.append([t.signature for t in page])
+
+        assert pages == [["0x04", "0x03"], ["0x02", "0x01"], ["0x00"]]
+        assert progress == [("0x03", False), ("0x01", False), ("0x00", True)]
+
+    async def test_it_resumes_after_the_cursor(self, provider, monkeypatch):
+        await self._history(provider, monkeypatch, 5)
+        seen = []
+        async for page in provider.iter_wallet_history(
+            WALLET, page_size=10, start_cursor="0x02",
+        ):
+            seen += [t.signature for t in page]
+        assert seen == ["0x01", "0x00"]
+
+    async def test_an_empty_history_reports_exhaustion(
+        self, provider, monkeypatch,
+    ):
+        await self._history(provider, monkeypatch, 0)
+        progress = []
+
+        async def on_page(cursor, exhausted):
+            progress.append(exhausted)
+
+        async for _ in provider.iter_wallet_history(WALLET, on_page=on_page):
+            pass
+        assert progress == [True]
 
 
 class TestUnsupportedOperationsSaySo:

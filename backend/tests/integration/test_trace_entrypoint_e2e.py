@@ -112,7 +112,7 @@ class StubProvider:
     def __init__(self, parsed):
         self._parsed = parsed
 
-    async def get_transaction(self, signature):
+    async def get_transaction(self, signature, wallet_address=None):
         return self._parsed
 
     def _parse_helius_transaction(self, raw, wallet_address):

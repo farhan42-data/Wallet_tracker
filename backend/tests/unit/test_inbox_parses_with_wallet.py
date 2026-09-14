@@ -121,36 +121,46 @@ class TestClassificationDependsOnIt:
         assert result.value_sol == 1.0
 
 
-class TestBothPipelinePathsReParse:
+class TestBothPipelinePathsParseWithTheWallet:
     """The live path and the durable path must agree about a swap.
 
-    Structural, because the failure is an OMISSION — a missing call
+    Structural, because the failure is an OMISSION — a missing argument
     cannot be caught by asserting on what the remaining code returns
     without a live provider.
+
+    THE INVARIANT IS "WITH THE WALLET", NOT A MECHANISM. These tests used
+    to require the literal `_parse_helius_transaction` in the runner —
+    one provider's private method. That pinned the mechanism, and the
+    mechanism was itself a defect: on Robinhood Chain the provider has no
+    such method, so every observation raised AttributeError and would
+    have been poisoned. The wallet now travels through the provider
+    INTERFACE, and that is what is asserted.
     """
 
-    def test_the_inbox_runner_reparses_with_the_wallet(self):
+    def test_the_inbox_runner_fetches_with_the_wallet(self):
         source = inspect.getsource(inbox_runner.run_once)
-
-        assert "_parse_helius_transaction" in source, (
-            "the inbox runner no longer re-parses with the wallet; every "
-            "event will classify as a non-swap and no decision will ever "
-            "be produced by the path the runtime actually uses"
-        )
-        assert "claim.wallet_address" in source, (
-            "re-parsing without the claim's wallet address is the same bug"
+        assert "wallet_address=claim.wallet_address" in source, (
+            "the inbox runner no longer passes the claim's wallet to the "
+            "provider; every event will classify as a non-swap and no "
+            "decision will ever be produced by the path the runtime uses"
         )
 
-    def test_it_reparses_before_classifying(self):
-        source = inspect.getsource(inbox_runner.run_once)
-        assert source.index("_parse_helius_transaction") < source.index(
-            "classify_parsed(parsed, result)"
-        ), "classification runs before the wallet-aware re-parse"
-
-    def test_the_live_path_still_reparses_too(self):
+    def test_the_live_path_fetches_with_the_wallet(self):
         source = inspect.getsource(live_pipeline._handle_wallet_event_inner)
-        assert "_parse_helius_transaction" in source
-        assert "result.wallet_address" in source
+        assert "wallet_address=result.wallet_address" in source
+
+    def test_neither_path_calls_a_provider_private_method(self):
+        """A pipeline that reaches into one provider's internals only
+        works on that provider's chain."""
+        for fn in (inbox_runner.run_once,
+                   live_pipeline._handle_wallet_event_inner):
+            assert "provider._" not in inspect.getsource(fn), fn.__name__
+
+    def test_the_wallet_is_passed_before_classifying(self):
+        source = inspect.getsource(inbox_runner.run_once)
+        assert source.index("wallet_address=claim.wallet_address") < (
+            source.index("classify_parsed(parsed, result)")
+        )
 
     def test_the_two_paths_use_the_same_classifier(self):
         """One definition of a BUY, not two."""
@@ -158,3 +168,43 @@ class TestBothPipelinePathsReParse:
         assert "classify_parsed" in inspect.getsource(
             live_pipeline._handle_wallet_event_inner
         )
+
+
+class TestTheProviderInterfaceCarriesTheWallet:
+    """Both real providers must accept it and parse with it."""
+
+    def test_helius_parses_with_the_wallet_it_is_given(self, monkeypatch):
+        import asyncio
+
+        provider = HeliusProvider()
+
+        class _Resp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return [_raw_swap()]
+
+        class _Client:
+            async def post(self, *a, **k):
+                return _Resp()
+
+        async def _client():
+            return _Client()
+
+        monkeypatch.setattr(provider, "_get_client", _client)
+        parsed = asyncio.run(
+            provider.get_transaction("sig", wallet_address=WALLET)
+        )
+        assert parsed.is_swap is True
+        assert parsed.token_out_address == TOKEN
+
+    def test_robinhood_has_no_helius_internals_to_call(self):
+        """The fact that made the old runner fail on Robinhood Chain."""
+        from app.services.blockchain.robinhood_provider import (
+            RobinhoodProvider,
+        )
+
+        assert not hasattr(RobinhoodProvider, "_parse_helius_transaction")
+        params = inspect.signature(RobinhoodProvider.get_transaction).parameters
+        assert "wallet_address" in params

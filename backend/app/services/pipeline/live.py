@@ -324,21 +324,18 @@ async def _handle_wallet_event_inner(event: dict, trace_box: dict) -> dict:
         # ── Fetch the full transaction ──────────────────────────────
         provider = _get_provider()
         with trace.stage("fetch"):
-            parsed = await provider.get_transaction(signature)
+            # With the wallet: net flows — and therefore swap detection —
+            # are computed for a wallet. Through the provider interface,
+            # never a provider's private parser; see inbox/runner.py.
+            parsed = await provider.get_transaction(
+                signature, wallet_address=result.wallet_address,
+            )
         result.fetch_ms = trace.stages["fetch"].duration_ms
 
         if parsed is None:
             result.stage = "skipped"
             result.skipped_reason = "Provider returned no transaction detail."
             return result.as_dict()
-
-        # get_transaction has no wallet context, so re-parse with it — that
-        # is what makes flow-based swap detection possible.
-        with trace.stage("parse"):
-            if parsed.raw_data:
-                parsed = provider._parse_helius_transaction(
-                    parsed.raw_data, result.wallet_address
-                )
 
         result.block_time = parsed.block_time
         if parsed.block_time:
@@ -347,7 +344,11 @@ async def _handle_wallet_event_inner(event: dict, trace_box: dict) -> dict:
             )
 
         # ── Classify ────────────────────────────────────────────────
-        classify_parsed(parsed, result)
+        # Timed as the "parse" stage. Decoding the transaction now happens
+        # inside the provider call and is counted in "fetch"; this stage
+        # is interpreting the decoded flows as BUY / SELL / other.
+        with trace.stage("parse"):
+            classify_parsed(parsed, result)
 
         # ── Persist raw evidence, idempotently ──────────────────────
         async with _database.async_session_factory() as db:

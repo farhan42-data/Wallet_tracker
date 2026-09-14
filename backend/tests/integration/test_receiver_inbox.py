@@ -124,7 +124,7 @@ class GoodProvider:
         self.by_sig = parsed_by_sig
         self.calls = 0
 
-    async def get_transaction(self, signature):
+    async def get_transaction(self, signature, wallet_address=None):
         self.calls += 1
         return self.by_sig.get(signature)
 
@@ -281,7 +281,7 @@ class TestReceiverIsNotSerialized:
         try:
             # A worker is stuck on a very slow provider.
             class SlowProvider:
-                async def get_transaction(self, signature):
+                async def get_transaction(self, signature, wallet_address=None):
                     await asyncio.sleep(2.0)
                     return None
 
@@ -453,7 +453,7 @@ class TestReceivedObservationsProcessCorrectly:
                 def __init__(self):
                     self.calls = 0
 
-                async def get_transaction(self, signature):
+                async def get_transaction(self, signature, wallet_address=None):
                     self.calls += 1
                     if self.calls == 1:
                         raise httpx.ConnectTimeout("blip")

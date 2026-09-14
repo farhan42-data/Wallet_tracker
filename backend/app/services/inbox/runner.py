@@ -98,7 +98,10 @@ async def run_once(
     stage = "fetch"
     try:
         fetch_started = time.perf_counter()
-        parsed = await provider.get_transaction(claim.signature)
+        # WITH THE WALLET. See the comment at the parse stage below.
+        parsed = await provider.get_transaction(
+            claim.signature, wallet_address=claim.wallet_address,
+        )
         outcome.fetch_ms = round(
             (time.perf_counter() - fetch_started) * 1000, 2
         )
@@ -117,30 +120,21 @@ async def run_once(
         stage = "parse"
         result, trace = _begin_result(claim)
 
-        # RE-PARSE WITH THE WALLET. Without this, nothing is ever a swap.
+        # PARSED WITH THE WALLET. Without it, nothing is ever a swap.
         #
-        # `get_transaction(signature)` has no wallet context, and
-        # `_parse_helius_transaction` computes net asset flows only
-        # `if wallet_address and success`. Parsed without a wallet, every
-        # transaction comes back `is_swap=False` with token_in,
-        # token_out and value_sol all None — so `classify_parsed` returns
-        # AMBIGUOUS, the runner returns before the decision chain, and no
-        # Signal, Decision, sizing, risk verdict or paper order is ever
-        # produced. The durable path could not copy a trade at all.
+        # Net asset flows are computed FOR a wallet, so a transaction
+        # parsed without one comes back `is_swap=False` with token_in,
+        # token_out and value_sol all None — `classify_parsed` returns
+        # AMBIGUOUS and no Signal, Decision or paper order is produced.
+        # Reproduced on a real PUMP_AMM swap (3xxfDWmLYkJz2d6ncNVpVvUp1g…).
         #
-        # Reproduced on a real PUMP_AMM swap
-        # (3xxfDWmLYkJz2d6ncNVpVvUp1gxJFQqD3NYdW…): Helius reported
-        # is_swap=True, the pipeline stored is_swap=False with every swap
-        # field NULL.
-        #
-        # `pipeline/live.py` already does exactly this, with a comment
-        # saying why. The inbox runner was written without it, so the two
-        # paths disagreed about what a swap is — and the one the runtime
-        # actually uses was the broken one.
-        if parsed.raw_data:
-            parsed = provider._parse_helius_transaction(
-                parsed.raw_data, claim.wallet_address
-            )
+        # This used to be done by fetching without the wallet and then
+        # re-parsing through `_parse_helius_transaction(raw, wallet)` — a
+        # PRIVATE method of one provider. On Robinhood Chain that line
+        # raised AttributeError on every observation, so every one would
+        # have been poisoned and no trade could ever be copied. The wallet
+        # is now part of the provider interface (`get_transaction(sig,
+        # wallet_address)`), and both providers parse with it directly.
 
         classify_parsed(parsed, result)
 

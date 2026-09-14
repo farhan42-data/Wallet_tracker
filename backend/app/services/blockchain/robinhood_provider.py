@@ -62,9 +62,9 @@ import httpx
 from app.core.logging import get_logger, safe_error
 from app.services.blockchain.chains import Chain, validate_address
 from app.services.blockchain.evm_rpc import (
-    PUBLIC_RPC, SWAP_TOPICS, TRANSFER_TOPIC, WEI_PER_ETH, EvmRpcClient,
-    RpcError, UnsupportedOperation, _to_int, to_checksum_lower,
-    topic_to_address,
+    LOG_CHUNK_BLOCKS, PUBLIC_RPC, SWAP_TOPICS, TRANSFER_TOPIC, WEI_PER_ETH,
+    EvmRpcClient, RpcError, UnsupportedOperation, _to_int,
+    to_checksum_lower, topic_to_address,
 )
 from app.services.blockchain.providers import (
     BlockchainDataProvider, ParsedTransaction,
@@ -89,14 +89,16 @@ _DUST = 1e-12
 #: The burn/mint counterparty. A WETH transfer TO it is an unwrap.
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
-#: Blocks per `eth_getLogs` call. The public endpoint rate-limits hard
-#: and answers "Too Many Requests" rather than a range error, so this is
-#: tuned for the limiter rather than for a documented range cap.
-LOG_CHUNK_BLOCKS = 50_000
+# LOG_CHUNK_BLOCKS now lives in evm_rpc, beside the one reader that
+# uses it; it is re-exported here for existing importers.
 
 #: How far back a history scan reaches by default. Bounded so a caller
 #: cannot accidentally ask a rate-limited endpoint for the whole chain;
 #: an explicit argument raises it when a deeper backfill is wanted.
+#:
+#: MEASURED, AND SHORT: this chain produces ~9.8 blocks a second, so
+#: 250,000 blocks is about SEVEN HOURS of history. Enough to see what a
+#: wallet is doing now; not enough to judge its record.
 DEFAULT_LOOKBACK_BLOCKS = 250_000
 
 
@@ -108,14 +110,27 @@ class RobinhoodProvider(BlockchainDataProvider):
         rpc_url: Optional[str] = None,
         network: str = "mainnet",
         weth_address: str = WETH_MAINNET,
+        logs_url: Optional[str] = None,
     ):
         self.network = network
         self.rpc = EvmRpcClient(rpc_url or PUBLIC_RPC[network])
+        #: RANGE QUERIES GO TO A SEPARATE ENDPOINT, and must.
+        #:
+        #: Alchemy's free tier refuses `eth_getLogs` over more than 10
+        #: blocks — one second of this chain. The history scan asks for
+        #: 50,000 at a time, so with the Alchemy URL configured every
+        #: chunk was refused and wallet history came back empty. The
+        #: public node accepts wide ranges (capped at 10,000 results,
+        #: which `get_logs` splits around), so it is the default here,
+        #: while single-transaction reads stay on the faster keyed
+        #: endpoint. A deployment on a paid plan can point both at it.
+        self.logs = EvmRpcClient(logs_url or PUBLIC_RPC[network])
         self.weth = to_checksum_lower(weth_address)
         self._decimals_cache: Dict[str, Optional[int]] = {}
 
     async def close(self) -> None:
         await self.rpc.close()
+        await self.logs.close()
 
     # ── Interface ───────────────────────────────────────────────────
 
@@ -190,57 +205,102 @@ class RobinhoodProvider(BlockchainDataProvider):
             is by block, newest first, and `limit` truncates.
         """
         wallet = to_checksum_lower(wallet_address)
-        topic = "0x" + "0" * 24 + wallet[2:]
-
-        latest = await self.rpc.block_number()
-        start = max(0, latest - lookback_blocks)
-
-        tx_hashes: List[str] = []
-        seen: set = set()
-
-        for from_block in range(start, latest + 1, LOG_CHUNK_BLOCKS):
-            to_block = min(from_block + LOG_CHUNK_BLOCKS - 1, latest)
-
-            # Two queries: the wallet as sender, and as recipient. A
-            # single call cannot OR across topic POSITIONS.
-            for topics in (
-                [TRANSFER_TOPIC, topic, None],
-                [TRANSFER_TOPIC, None, topic],
-            ):
-                try:
-                    logs = await self.rpc.call("eth_getLogs", [{
-                        "fromBlock": hex(from_block),
-                        "toBlock": hex(to_block),
-                        "topics": topics,
-                    }]) or []
-                except (RpcError, httpx.HTTPError) as exc:
-                    # A failed CHUNK is a hole in the history, and a hole
-                    # silently narrows a wallet's apparent record. Logged
-                    # loudly rather than swallowed, because the
-                    # intelligence layer scores on completeness.
-                    logger.warning(
-                        "Wallet history chunk failed",
-                        wallet=wallet[:12], from_block=from_block,
-                        error=safe_error(exc),
-                    )
-                    continue
-
-                for log in logs:
-                    h = log.get("transactionHash")
-                    if h and h not in seen:
-                        seen.add(h)
-                        tx_hashes.append(h)
-
-        # Newest first, then parse only as many as asked for — parsing
-        # costs several RPC calls each, so truncating first is the
-        # difference between one page and hundreds of round trips.
-        tx_hashes.reverse()
         out: List[ParsedTransaction] = []
-        for h in tx_hashes[:limit]:
+        for h in (await self._history_hashes(wallet, lookback_blocks))[:limit]:
             parsed = await self.get_transaction(h, wallet_address=wallet)
             if parsed is not None:
                 out.append(parsed)
         return out
+
+    async def iter_wallet_history(
+        self,
+        wallet_address: str,
+        max_transactions: int = 2000,
+        page_size: int = 100,
+        start_cursor: Optional[str] = None,
+        on_page=None,
+        lookback_blocks: int = DEFAULT_LOOKBACK_BLOCKS,
+    ):
+        """Pages of a wallet's history, newest first — what ingestion calls.
+
+        MISSING UNTIL NOW, and ingestion depends on it: `ingest.py`
+        walks `provider.iter_wallet_history(...)`, a method only the
+        Helius provider had. Adding a Robinhood wallet therefore raised
+        AttributeError before a single transaction was read.
+
+        Same contract as the Helius version. The cursor is the hash of
+        the last transaction in the page, and `on_page(cursor,
+        exhausted)` is called after the consumer has processed the page,
+        so a crash replays at most one page — harmless, because rows are
+        unique on (wallet, signature).
+
+        Resumption: the list of hashes is recomputed, and paging restarts
+        just after `start_cursor`. If that hash is no longer inside the
+        lookback window, paging starts from the newest — replayed rows
+        are no-ops, and silently skipping ones never stored would not be.
+        """
+        wallet = to_checksum_lower(wallet_address)
+        hashes = await self._history_hashes(wallet, lookback_blocks)
+
+        if start_cursor and start_cursor in hashes:
+            hashes = hashes[hashes.index(start_cursor) + 1:]
+        hashes = hashes[:max_transactions]
+
+        if not hashes:
+            if on_page:
+                await on_page(start_cursor, True)
+            return
+
+        for i in range(0, len(hashes), page_size):
+            chunk = hashes[i:i + page_size]
+            page: List[ParsedTransaction] = []
+            for h in chunk:
+                parsed = await self.get_transaction(h, wallet_address=wallet)
+                if parsed is not None:
+                    page.append(parsed)
+            if page:
+                yield page
+            if on_page:
+                await on_page(chunk[-1], i + page_size >= len(hashes))
+
+    async def _history_hashes(
+        self, wallet: str, lookback_blocks: int,
+    ) -> List[str]:
+        """Transaction hashes the wallet was party to, newest first.
+
+        Two topic-filtered queries — the wallet as sender, and as
+        recipient — because one call cannot OR across topic POSITIONS.
+        Ordered by (block, log index) rather than by query order, which
+        is what "newest first" has to mean once the two result sets are
+        merged.
+
+        Raises if the range cannot be read in full. See
+        `EvmRpcClient.get_logs`: a hole must fail, not shorten.
+        """
+        topic = "0x" + "0" * 24 + wallet[2:]
+        # The head as the LOGS node sees it. The keyed endpoint can be a
+        # few blocks ahead, and asking a node for blocks it has not
+        # produced yet is refused or silently short.
+        latest = await self.logs.block_number()
+        start = max(0, latest - lookback_blocks)
+
+        found: Dict[str, tuple] = {}
+        for topics in (
+            [TRANSFER_TOPIC, topic, None],
+            [TRANSFER_TOPIC, None, topic],
+        ):
+            for log in await self.logs.get_logs(start, latest, topics):
+                h = log.get("transactionHash")
+                if not h:
+                    continue
+                position = (
+                    _to_int(log.get("blockNumber")),
+                    _to_int(log.get("logIndex")),
+                )
+                if h not in found or position < found[h]:
+                    found[h] = position
+
+        return sorted(found, key=lambda h: found[h], reverse=True)
 
     async def get_wallet_token_balances(
         self, wallet_address: str,
@@ -304,6 +364,36 @@ class RobinhoodProvider(BlockchainDataProvider):
             if topics and topics[0].lower() in SWAP_TOPICS:
                 return SWAP_TOPICS[topics[0].lower()]
         return None
+
+    async def _native_received(
+        self, tx: dict, wallet: str, fee_wei: int,
+    ) -> int:
+        """Wei of ETH `wallet` received in `tx`, from its balance change.
+
+        Zero when the change cannot be attributed to this transaction
+        alone. RAISES when the balances cannot be read: returning zero
+        there would turn a transient failure into a permanently missed
+        SELL, while raising lets the inbox retry (an `RpcError` is
+        RETRYABLE).
+        """
+        block = _to_int(tx.get("blockNumber"))
+        before, after, sent_before, sent_after = await self.rpc.batch([
+            ("eth_getBalance", [wallet, hex(block - 1)]),
+            ("eth_getBalance", [wallet, hex(block)]),
+            ("eth_getTransactionCount", [wallet, hex(block - 1)]),
+            ("eth_getTransactionCount", [wallet, hex(block)]),
+        ])
+        if None in (before, after, sent_before, sent_after):
+            raise RpcError(
+                "balance lookup failed, so it is unknown whether this "
+                "transaction sold into ETH"
+            )
+        if _to_int(sent_after) - _to_int(sent_before) != 1:
+            return 0
+        return (
+            _to_int(after) - _to_int(before) + fee_wei
+            + _to_int(tx.get("value"))
+        )
 
     async def _parse(
         self,
@@ -401,6 +491,42 @@ class RobinhoodProvider(BlockchainDataProvider):
                     unwrapped += _to_int(log.get("data"))
             if unwrapped:
                 raw_flows[self.weth] = raw_flows.get(self.weth, 0) + unwrapped
+
+        # ── A SELL INTO NATIVE ETH, WHICH NO LOG SHOWS AT ALL ───────
+        #
+        # The unwrap inference above covers routes through WETH. Uniswap
+        # v4 pools pair tokens with NATIVE ETH directly — 54% of new v4
+        # pools, measured — and the PoolManager pays the seller by
+        # internal call. No WETH moves, nothing is logged, and a real sell
+        # arrived here as "token out, nothing back": AMBIGUOUS, never a
+        # SELL, and so never mirrored as an exit. Found on live mainnet
+        # traffic, not in review.
+        #
+        # The wallet's ETH balance is the fact the logs are missing. What
+        # it received is its balance change across the block, plus the
+        # gas it paid, plus any value it sent. Verified against real
+        # sells: EXACT to the wei, and on a pool whose hook takes 1% it
+        # matched what the seller received rather than the pool's own
+        # Swap event, which reports the amount before the hook's cut.
+        #
+        # Only when it can be attributed. The wallet must have sent this
+        # transaction and exactly ONE transaction in the block — the
+        # nonce says so — or the balance change mixes several trades.
+        # Still inferred, not traced: ETH sent to the wallet by someone
+        # else in the same block would be counted. `debug_trace*` would
+        # make it a fact, and is not available on the public endpoint.
+        outgoing_raw = [v for v in raw_flows.values() if v < 0]
+        incoming_raw = [v for v in raw_flows.values() if v > 0]
+        if (
+            wallet_sent_tx
+            and not raw_flows.get(self.weth)
+            and outgoing_raw and not incoming_raw
+        ):
+            received = await self._native_received(
+                tx, wallet, gas_used * gas_price,
+            )
+            if received > 0:
+                raw_flows[self.weth] = received
 
         scaled: List[Tuple[str, float]] = []
         for token, raw in raw_flows.items():

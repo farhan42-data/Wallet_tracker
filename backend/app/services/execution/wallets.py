@@ -455,3 +455,40 @@ def load_signing_keypair(wallet: ExecutionWallet):
             "address. Refusing to sign."
         )
     return keypair
+
+
+def load_evm_signing_key(wallet: ExecutionWallet) -> bytes:
+    """Decrypt and return the raw secp256k1 secret for a delegated signer.
+
+    The EVM sibling of `load_signing_keypair`, and here for the same
+    structural reason: `keyvault.decrypt_secret` is called from this
+    module and no other, so the plaintext boundary stays one file no
+    matter how many chains sign. Returns raw key material — its only
+    caller, `execution/evm_signer.py`, uses it inside a single function
+    body and never lets it escape.
+
+    Refuses anything that is not an active delegated signer, and checks
+    the decrypted key derives the address the row claims before it is
+    used — the AAD already binds ciphertext to address, so this can only
+    fail if something is deeply wrong, which is exactly when a loud,
+    specific refusal is worth having.
+    """
+    if not wallet.can_sign:
+        raise PermissionError(
+            f"Wallet {wallet.address[:12]}… is not an active delegated "
+            f"signer ({wallet.kind.value}, active={wallet.is_active}); it "
+            f"holds no signing authority."
+        )
+
+    secret = keyvault.decrypt_secret(
+        wallet.encrypted_secret, address=wallet.address
+    )
+
+    from eth_account import Account
+
+    if Account.from_key(secret).address.lower() != wallet.address.lower():
+        raise keyvault.KeyVaultCorrupt(
+            "Decrypted key material does not correspond to this wallet's "
+            "address. Refusing to sign."
+        )
+    return secret

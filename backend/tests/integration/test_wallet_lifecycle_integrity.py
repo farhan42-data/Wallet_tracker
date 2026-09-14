@@ -54,7 +54,7 @@ class GoodProvider:
     def __init__(self, parsed):
         self.parsed = parsed
 
-    async def get_transaction(self, signature):
+    async def get_transaction(self, signature, wallet_address=None):
         return self.parsed
 
 
@@ -144,7 +144,7 @@ class TestRemovalCancelsInboxWork:
         try:
             # A real failure puts it in RETRYABLE, due immediately.
             class Broken:
-                async def get_transaction(self, signature):
+                async def get_transaction(self, signature, wallet_address=None):
                     raise httpx.ConnectTimeout("down")
 
             out = await run_once(new_worker_id(), Broken())

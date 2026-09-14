@@ -295,6 +295,7 @@ def provider_for(chain: Optional[Chain] = None):
 
         return RobinhoodProvider(
             rpc_url=settings.ROBINHOOD_RPC_URL or None,
+            logs_url=settings.ROBINHOOD_LOGS_RPC_URL or None,
         )
 
     from app.services.blockchain.helius_provider import HeliusProvider
@@ -316,6 +317,7 @@ def listener_for(chain: Optional[Chain] = None, *, on_event=None):
             on_event=on_event,
             rpc_url=settings.ROBINHOOD_RPC_URL or None,
             ws_url=settings.ROBINHOOD_WS_URL or None,
+            logs_url=settings.ROBINHOOD_LOGS_RPC_URL or None,
         )
 
     from app.services.blockchain.listener import BlockchainListener

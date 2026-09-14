@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import re
 from typing import Tuple
 
 import httpx
@@ -171,6 +172,24 @@ def classify(exc: BaseException) -> Tuple[FailureClass, str]:
 
     if isinstance(exc, (asyncio.TimeoutError, ConnectionError)):
         return FailureClass.RETRYABLE, f"TRANSPORT_{type(exc).__name__}"
+
+    # The EVM client's own error — Robinhood Chain. Without this rule
+    # every one of them fell through to UNKNOWN and the smaller budget, so
+    # a rate limit during parsing would POISON the observation: the same
+    # defect as the 33,288 Solana observations lost behind RetryError,
+    # waiting on the other chain.
+    #
+    # `EvmRpcClient.call` has already retried 429 and 5xx before raising,
+    # so what arrives is either a node that stayed unhealthy (the moment,
+    # not the event) or a node that REFUSED the request with a 4xx, which
+    # it will do again.
+    from app.services.blockchain.evm_rpc import RpcError
+
+    if isinstance(exc, RpcError):
+        status = re.search(r"HTTP (\d{3}) from the node", str(exc))
+        if status and status.group(1).startswith("4") and status.group(1) != "429":
+            return FailureClass.PERMANENT, f"RPC_HTTP_{status.group(1)}"
+        return FailureClass.RETRYABLE, "RPC_ERROR"
 
     # Database transport. IntegrityError is checked FIRST and is NOT
     # retryable: it means a constraint rejected the data, and the same

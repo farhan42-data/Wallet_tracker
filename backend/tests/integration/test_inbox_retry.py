@@ -53,7 +53,7 @@ class FailingProvider:
         self.succeed_after = succeed_after
         self.parsed = parsed
 
-    async def get_transaction(self, signature):
+    async def get_transaction(self, signature, wallet_address=None):
         self.calls += 1
         if self.succeed_after is not None and self.calls > self.succeed_after:
             return self.parsed
@@ -66,7 +66,7 @@ class LaggingProvider:
     def __init__(self):
         self.calls = 0
 
-    async def get_transaction(self, signature):
+    async def get_transaction(self, signature, wallet_address=None):
         self.calls += 1
         return None
 
@@ -76,7 +76,7 @@ class GoodProvider:
         self.parsed = parsed
         self.calls = 0
 
-    async def get_transaction(self, signature):
+    async def get_transaction(self, signature, wallet_address=None):
         self.calls += 1
         return self.parsed
 

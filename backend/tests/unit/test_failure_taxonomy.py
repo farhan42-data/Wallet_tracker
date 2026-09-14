@@ -160,3 +160,36 @@ class TestWrappedExceptionsAreUnwrapped:
 
         _, label = classify(RuntimeError("nothing inside"))
         assert "RuntimeError" in label
+
+
+class TestEvmRpcErrors:
+    """Robinhood Chain's RPC failures had no rule and fell to UNKNOWN."""
+
+    def _rpc(self, msg):
+        from app.services.blockchain.evm_rpc import RpcError
+
+        return RpcError(msg)
+
+    def test_an_exhausted_rate_limit_is_retryable(self):
+        exc = self._rpc(
+            "eth_getBlockByNumber failed after 3 attempts: "
+            "eth_getBlockByNumber: HTTP 429 from the node"
+        )
+        assert classify(exc) == (FailureClass.RETRYABLE, "RPC_ERROR")
+
+    def test_a_server_error_is_retryable(self):
+        exc = self._rpc("eth_call failed after 3 attempts: eth_call: HTTP 503 from the node")
+        assert classify(exc)[0] is FailureClass.RETRYABLE
+
+    def test_a_refused_request_is_permanent(self):
+        exc = self._rpc("eth_getLogs: HTTP 400 from the node: up to a 10 block range")
+        assert classify(exc) == (FailureClass.PERMANENT, "RPC_HTTP_400")
+
+    def test_a_json_rpc_error_is_retryable(self):
+        """Includes node lag ("header not found"), which clears itself."""
+        exc = self._rpc("eth_getBalance failed: header not found")
+        assert classify(exc)[0] is FailureClass.RETRYABLE
+
+    def test_it_is_never_unknown(self):
+        for msg in ("x", "eth_call failed: execution reverted", ""):
+            assert classify(self._rpc(msg))[0] is not FailureClass.UNKNOWN

@@ -27,11 +27,12 @@ score a wallet on.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any, Dict, List, Optional
 
 import httpx
 
-from app.core.logging import get_logger, safe_error
+from app.core.logging import get_logger, safe_error, scrub_secrets
 
 logger = get_logger(__name__)
 
@@ -71,6 +72,32 @@ _DECIMALS_SELECTOR = "0x313ce567"
 WEI_PER_ETH = 10 ** 18
 
 _TIMEOUT = 20.0
+
+#: Blocks per `eth_getLogs` call. The public endpoint accepts ranges far
+#: wider than this but caps a RESULT at 10,000 logs, so the unit of work
+#: is bounded by what a busy range can return rather than by a range
+#: limit. At the measured 9.8 blocks/s this is about 85 minutes of chain.
+LOG_CHUNK_BLOCKS = 50_000
+
+#: The narrowest range a too-large result is split down to before giving
+#: up. Below this, a query that still overflows is not a sizing problem
+#: and splitting further would only multiply calls.
+MIN_LOG_SPLIT_BLOCKS = 256
+
+#: Refusals that mean "ask for less", as opposed to "the request is
+#: wrong". Measured wording: the public node says "logs matched by query
+#: exceeds limit of 10000"; Alchemy's free tier says "you can make
+#: eth_getLogs requests with up to a 10 block range"; geth-derived nodes
+#: say "query returned more than 10000 results".
+#:
+#: Deliberately NOT "too many" or "limit" on their own: those also match
+#: "Too many requests" and "rate limit", and splitting a range in answer
+#: to a rate limit doubles the load on a node that has just asked for
+#: less.
+_SIZE_LIMIT = re.compile(
+    r"(?i)exceed|more than \d+ results|too many (?:logs|results|blocks)"
+    r"|too large|block range|range limit"
+)
 
 #: Retry budget for a rate-limited public endpoint. Three attempts with
 #: doubling delay bounds the worst case at ~1.5s of waiting, which is
@@ -112,6 +139,35 @@ def _to_int(value: Optional[str]) -> int:
     if value in (None, "", "0x"):
         return 0
     return int(value, 16)
+
+
+def _rejection(method: str, resp: httpx.Response) -> str:
+    """Why the node refused a request, in the node's own words.
+
+    `raise_for_status()` was used here, and it threw away the one thing
+    worth having. A node that refuses a request says why in a JSON-RPC
+    error body — Alchemy answers an over-wide `eth_getLogs` with HTTP 400
+    and a message naming its limit — and httpx's exception carried only
+    "400 Bad Request" and the request URL. So the reason was discarded
+    and the URL, which for a keyed provider carries the credential, was
+    kept. Exactly backwards.
+
+    The message is not trusted to be short or clean: it is truncated and
+    passed through the scrubber, because a provider is free to echo the
+    request back.
+    """
+    reason = ""
+    try:
+        body = resp.json()
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            reason = str(error.get("message") or error)
+        elif error:
+            reason = str(error)
+    except ValueError:
+        reason = resp.text or ""
+    reason = scrub_secrets(reason.strip() or "no reason given")[:300]
+    return f"{method}: HTTP {resp.status_code} from the node: {reason}"
 
 
 class EvmRpcClient:
@@ -167,7 +223,8 @@ class EvmRpcClient:
                         f"{method}: HTTP {resp.status_code} from the node"
                     )
                 else:
-                    resp.raise_for_status()
+                    if resp.status_code >= 400:
+                        raise RpcError(_rejection(method, resp))
                     body = resp.json()
                     if "error" in body:
                         raise RpcError(
@@ -202,6 +259,63 @@ class EvmRpcClient:
             else:
                 out.append(r)
         return out
+
+    async def get_logs(
+        self,
+        from_block: int,
+        to_block: int,
+        topics: list,
+        *,
+        address: Optional[str] = None,
+        chunk: int = LOG_CHUNK_BLOCKS,
+    ) -> List[dict]:
+        """Every log in `[from_block, to_block]` matching the filter.
+
+        ALL OR NOTHING. Raises `RpcError` if any part of the range cannot
+        be read, rather than returning the parts that could. The previous
+        per-caller loops logged a failed chunk and carried on, which
+        turned a refused query into a SHORTER HISTORY — indistinguishable
+        from a wallet that simply traded less. It happened for real:
+        pointed at Alchemy's free tier, every chunk was refused and a
+        wallet's history came back empty without an error anywhere.
+
+        A result the node calls too large is split in half and retried,
+        down to `MIN_LOG_SPLIT_BLOCKS`. Busy ranges are uneven — a wallet
+        that runs a bot can exceed the public node's 10,000-log cap in a
+        few minutes of chain — and halving finds the size that works
+        without making every quiet range pay for the busiest one.
+
+        `topics` follows JSON-RPC: a list per position, where a nested
+        list is an OR. One query can therefore cover many wallets.
+        """
+        out: List[dict] = []
+        start = from_block
+        while start <= to_block:
+            end = min(start + chunk - 1, to_block)
+            out.extend(await self._logs_range(start, end, topics, address))
+            start = end + 1
+        return out
+
+    async def _logs_range(
+        self, lo: int, hi: int, topics: list, address: Optional[str],
+    ) -> List[dict]:
+        params: Dict[str, Any] = {
+            "fromBlock": hex(lo), "toBlock": hex(hi), "topics": topics,
+        }
+        if address:
+            params["address"] = address
+        try:
+            return await self.call("eth_getLogs", [params]) or []
+        except RpcError as exc:
+            if hi - lo + 1 <= MIN_LOG_SPLIT_BLOCKS or not _SIZE_LIMIT.search(
+                str(exc)
+            ):
+                raise
+            mid = (lo + hi) // 2
+            return (
+                await self._logs_range(lo, mid, topics, address)
+                + await self._logs_range(mid + 1, hi, topics, address)
+            )
 
     # ── The handful of methods this phase needs ─────────────────────
 

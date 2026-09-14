@@ -26,8 +26,30 @@ import app.core.database as db_module
 
 pytestmark = pytest.mark.asyncio
 
-#: The head this repository expects. Updated when a migration is added.
-EXPECTED_HEAD = "0017_intent_submitted_signature"
+def _repository_head() -> str:
+    """The head of the migration scripts in THIS checkout.
+
+    Read from the scripts rather than written here. This was a constant
+    "updated when a migration is added", and three migrations were added
+    without updating it — so the check compared the database against a
+    head the repository had long since left, and failed against every
+    correctly migrated database. A value someone must remember to edit
+    is a check that eventually tests the wrong thing.
+    """
+    import os
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    backend = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    config = Config(os.path.join(backend, "alembic.ini"))
+    config.set_main_option(
+        "script_location", os.path.join(backend, "app", "migrations"),
+    )
+    return ScriptDirectory.from_config(config).get_current_head()
+
+
+EXPECTED_HEAD = _repository_head()
 
 #: Tables the application cannot function without.
 REQUIRED_TABLES = (

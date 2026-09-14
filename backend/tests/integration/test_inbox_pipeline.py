@@ -69,7 +69,7 @@ class GoodProvider:
         self.parsed = parsed
         self.calls = 0
 
-    async def get_transaction(self, signature):
+    async def get_transaction(self, signature, wallet_address=None):
         self.calls += 1
         return self.parsed
 
@@ -79,7 +79,7 @@ class RaisingProvider:
         self.exc = exc
         self.calls = 0
 
-    async def get_transaction(self, signature):
+    async def get_transaction(self, signature, wallet_address=None):
         self.calls += 1
         raise self.exc
 
@@ -686,7 +686,7 @@ class TestStaleRaceThroughRunOnce:
                 self.parsed = parsed
                 self.reclaimed_by = None
 
-            async def get_transaction(self, signature):
+            async def get_transaction(self, signature, wallet_address=None):
                 await _expire(obs_id)
                 async with db_module.async_session_factory() as db:
                     other = await claim_next(db, "worker-B")
@@ -744,7 +744,7 @@ class TestStaleRaceThroughRunOnce:
                 self.parsed = parsed
                 self.done = False
 
-            async def get_transaction(self, signature):
+            async def get_transaction(self, signature, wallet_address=None):
                 if not self.done:
                     self.done = True
                     await _expire(obs_id)
