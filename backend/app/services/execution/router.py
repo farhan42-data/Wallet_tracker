@@ -34,10 +34,29 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 from app.core.logging import get_logger
+from app.services.blockchain.chains import Chain, active_chain
 from app.services.execution.network import execution_permitted
 from app.services.runtime import state as runtime_state
 
 logger = get_logger(__name__)
+
+
+def _execution_permitted_for_active_chain() -> tuple:
+    """The live-execution gate for whichever chain this deployment trades.
+
+    Keys, balances and the mainnet double-switch are per-chain. A
+    Robinhood deployment must be gated by the EVM switches
+    (`EXECUTION_EVM_*`), not the Solana ones — reading the Solana gate on
+    an EVM deployment would let a Solana `EXECUTION_NETWORK=devnet` decide
+    whether real ETH can move, which is the cross-chain confusion the
+    separate gates exist to forbid.
+    """
+    if active_chain() is Chain.ROBINHOOD:
+        from app.services.execution.evm_network import evm_execution_permitted
+
+        return evm_execution_permitted()
+    return execution_permitted()
+
 
 # ── Routes. Stable strings: persisted in decision/intent records. ───
 ROUTE_PAPER_INLINE = "PAPER_INLINE"
@@ -100,7 +119,7 @@ def route_entry(state) -> ExecutionRoute:
         )
 
     if mode == "LIVE":
-        allowed, blocking = execution_permitted()
+        allowed, blocking = _execution_permitted_for_active_chain()
         if not allowed:
             # LIVE selected but the deployment refuses it. The intent is
             # marked so the worker can never claim it — an intent that
@@ -140,6 +159,7 @@ def live_execution_available() -> tuple:
     one thing to call. That function used to `return False`
     unconditionally while three other places asserted the same claim in
     prose; keeping the real answer in one function is what stops them
-    drifting again.
+    drifting again. Chain-aware, so an EVM deployment reports its own
+    gate.
     """
-    return execution_permitted()
+    return _execution_permitted_for_active_chain()
