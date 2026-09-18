@@ -98,3 +98,4 @@ __MACOSX/
 backups/
 *.sql.gz
 *.dump
+backend/rh_testnet.key
